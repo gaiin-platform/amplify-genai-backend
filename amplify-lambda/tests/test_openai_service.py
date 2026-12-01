@@ -43,6 +43,12 @@ def load_openai_service():
     stubs["pycommon.authz"].validated = fake_validated
     stubs["pycommon.llm.chat"].chat_streaming = Mock()
     stubs["requests"] = types.SimpleNamespace(get=Mock())
+    perms = stubs["pycommon.dal.providers.aws.resource_perms"]
+    perms.DynamoDBOperation = types.SimpleNamespace(BATCH_GET_ITEM="batch", PUT_ITEM="put", UPDATE_ITEM="update")
+    perms.S3Operation = types.SimpleNamespace(PUT_OBJECT="s3put")
+    # Pillow/AWS image storage is tested separately; here it is replaced by a recording fake.
+    stubs["chat.image_ingest"] = types.ModuleType("chat.image_ingest")
+    stubs["chat.image_ingest"].store_images = Mock(return_value=[])
     # load_chat_service()'s patch.dict drops chat.service on exit; keep the instance tests configure.
     stubs["chat.service"] = service
     with patch.dict(sys.modules, stubs):
@@ -114,6 +120,67 @@ class ChatCompletionsHandlerTests(unittest.TestCase):
         self.assertEqual(payload["messages"][1], {"role": "user", "content": "hi"})
         self.service.get_data_source_details.assert_called_once_with(["x@y.edu/1.json"])
         self.service.validate_assistant_id.assert_called_once_with("astp/a", "amp-key")
+
+    PNG = ("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==")
+
+    def image_request(self, **extra):
+        return self.valid(messages=[{"role": "user", "content": [
+            {"type": "text", "text": "what is this?"},
+            {"type": "image_url", "image_url": {"url": self.PNG, "detail": "high"}}]}], **extra)
+
+    def vision_models(self, supports=True):
+        self.mod.requests = self.stubs["requests"]
+        self.stubs["requests"].get.return_value = Mock(ok=True, status_code=200, json=Mock(return_value={
+            "success": True, "data": {"models": [{"id": "cheap-model", "supportsImages": supports}]}}))
+
+    def test_images_are_stored_and_sent_as_data_sources(self):
+        self.vision_models()
+        source = {"id": "s3://user@example.edu/2026-12-01/a.json", "name": "image_1.png", "type": "image/png",
+                  "data": {}, "metadata": {}, "key": "user@example.edu/2026-12-01/a.json"}
+        store = self.stubs["chat.image_ingest"].store_images
+        store.return_value = [source]
+        with patch.dict("os.environ", {"API_BASE_URL": "https://api.example"}):
+            response, _ = self.call(self.image_request(dataSources=["x@y.edu/1.json"]))
+        self.assertEqual(response["statusCode"], 200)
+        images, user = store.call_args.args
+        self.assertEqual(user, "user@example.edu")
+        self.assertEqual([(i["mime"], i["name"]) for i in images], [("image/png", "image_1.png")])
+        payload = self.chat_streaming.call_args.args[2]
+        self.assertEqual(payload["dataSources"], [source])  # get_data_source_details is mocked to return []
+        self.assertEqual(payload["messages"][-1], {"role": "user", "content": "what is this?"})
+        self.assertNotIn("images", payload)
+
+    def test_image_to_a_model_without_vision_is_rejected_before_storing(self):
+        self.vision_models(supports=False)
+        with patch.dict("os.environ", {"API_BASE_URL": "https://api.example"}):
+            response, body = self.call(self.image_request())
+        self.assertEqual(response["statusCode"], 400)
+        self.assertEqual(body["error"]["code"], "model_does_not_support_images")
+        self.assertEqual(body["error"]["param"], "model")
+        self.stubs["chat.image_ingest"].store_images.assert_not_called()
+        self.chat_streaming.assert_not_called()
+
+    def test_invalid_image_from_storage_is_a_400(self):
+        self.vision_models()
+        self.stubs["chat.image_ingest"].store_images.side_effect = self.mod.oc.OpenAIRequestError(
+            "Image #1 could not be decoded as an image.", param="messages", code="invalid_image_data")
+        with patch.dict("os.environ", {"API_BASE_URL": "https://api.example"}):
+            response, body = self.call(self.image_request())
+        self.assertEqual(response["statusCode"], 400)
+        self.assertEqual(body["error"]["code"], "invalid_image_data")
+        self.chat_streaming.assert_not_called()
+
+    def test_unexpected_storage_failure_is_a_500_without_details(self):
+        self.vision_models()
+        self.stubs["chat.image_ingest"].store_images.side_effect = RuntimeError("bucket secret-name denied")
+        with patch.dict("os.environ", {"API_BASE_URL": "https://api.example"}):
+            response, body = self.call(self.image_request())
+        self.assertEqual(response["statusCode"], 500)
+        self.assertNotIn("secret-name", response["body"])
+
+    def test_requests_without_images_never_touch_storage_or_the_model_list(self):
+        self.call(self.valid())
+        self.stubs["chat.image_ingest"].store_images.assert_not_called()
 
     def test_deployment_policy_disables_unavailable_features(self):
         self.service.get_prompt_config.return_value["availability"] = {
