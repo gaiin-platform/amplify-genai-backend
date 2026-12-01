@@ -106,7 +106,7 @@ class ParseRequestTests(unittest.TestCase):
 
     def test_non_text_content_parts_are_rejected(self):
         err = self.reject(request(messages=[{"role": "user", "content": [
-            {"type": "text", "text": "ok"}, {"type": "image_url", "image_url": {"url": "http://x"}}]}]))
+            {"type": "text", "text": "ok"}, {"type": "input_audio", "input_audio": {}}]}]))
         self.assertEqual(err.param, "messages[0].content[1].type")
         self.assertEqual(err.code, "unsupported_value")
 
@@ -408,3 +408,94 @@ class FinalizeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+PNG_B64 = ("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==")
+
+
+def image_part(url=None, **extra):
+    return {"type": "image_url", "image_url": {"url": url or f"data:image/png;base64,{PNG_B64}", **extra}}
+
+
+class ImageInputTests(unittest.TestCase):
+    def parse(self, messages):
+        return oc.parse_chat_completion_request(request(messages=messages))
+
+    def reject(self, messages):
+        with self.assertRaises(oc.OpenAIRequestError) as ctx:
+            self.parse(messages)
+        self.assertEqual(ctx.exception.status_code, 400)
+        return ctx.exception
+
+    def test_data_url_image_is_extracted_and_text_kept(self):
+        parsed = self.parse([{"role": "user", "content": [
+            {"type": "text", "text": "describe"}, image_part(detail="high")]}])
+        self.assertEqual(parsed["messages"], [{"role": "user", "content": "describe"}])
+        self.assertEqual(parsed["images"], [{"mime": "image/png", "data": PNG_B64, "name": "image_1.png"}])
+
+    def test_image_only_message_gets_a_default_prompt(self):
+        parsed = self.parse([{"role": "user", "content": [image_part()]}])
+        self.assertEqual(parsed["messages"][0]["content"], oc.DEFAULT_IMAGE_PROMPT)
+
+    def test_image_url_may_be_a_plain_string_and_jpg_alias_is_normalized(self):
+        parsed = self.parse([{"role": "user", "content": [
+            {"type": "image_url", "image_url": f"data:image/JPG;charset=utf-8;base64,{PNG_B64}"}]}])
+        self.assertEqual((parsed["images"][0]["mime"], parsed["images"][0]["name"]), ("image/jpeg", "image_1.jpg"))
+
+    def test_whitespace_in_base64_is_tolerated(self):
+        split = PNG_B64[:20] + "\n" + PNG_B64[20:]
+        parsed = self.parse([{"role": "user", "content": [image_part(f"data:image/png;base64,{split}")]}])
+        self.assertEqual(parsed["images"][0]["data"], PNG_B64)
+
+    def test_earlier_turn_images_move_to_last_message_with_placeholder(self):
+        parsed = self.parse([
+            {"role": "user", "content": [{"type": "text", "text": "look"}, image_part()]},
+            {"role": "assistant", "content": "a pixel"},
+            {"role": "user", "content": [{"type": "text", "text": "and this?"}, image_part()]},
+        ])
+        self.assertEqual([i["name"] for i in parsed["images"]], ["image_1.png", "image_2.png"])
+        self.assertEqual(parsed["messages"][0]["content"], "look\n[Attached image: image_1.png]")
+        self.assertEqual(parsed["messages"][2]["content"], "and this?")
+
+    def test_images_with_json_mode_still_bind_to_the_user_message(self):
+        parsed = oc.parse_chat_completion_request(request(
+            messages=[{"role": "user", "content": [image_part()]}], response_format={"type": "json_object"}))
+        self.assertEqual(parsed["images"][0]["name"], "image_1.png")
+        self.assertEqual(parsed["messages"][-1]["role"], "system")
+
+    def test_no_images_means_empty_list(self):
+        self.assertEqual(oc.parse_chat_completion_request(request())["images"], [])
+        self.assertNotIn("images", oc.to_amplify_payload(oc.parse_chat_completion_request(request())))
+
+    def test_remote_urls_are_not_fetched(self):
+        err = self.reject([{"role": "user", "content": [image_part("https://example.com/a.png")]}])
+        self.assertEqual((err.param, err.code), ("messages[0].content[0].image_url.url", "unsupported_value"))
+
+    def test_bad_images_are_rejected(self):
+        cases = {
+            "unsupported_value": f"data:image/svg+xml;base64,{PNG_B64}",
+            "invalid_image_data": "data:image/png;base64,not*base64!",
+        }
+        for code, url in cases.items():
+            with self.subTest(code=code):
+                self.assertEqual(self.reject([{"role": "user", "content": [image_part(url)]}]).code, code)
+        self.assertEqual(self.reject([{"role": "user", "content": [image_part("data:image/png;base64,")]}]).code,
+                         "invalid_image_data")
+        for part in ({"type": "image_url"}, {"type": "image_url", "image_url": {}},
+                     {"type": "image_url", "image_url": 5}):
+            with self.subTest(part=part):
+                self.assertEqual(self.reject([{"role": "user", "content": [part]}]).code, "invalid_type")
+
+    def test_oversized_and_too_many_images_are_rejected(self):
+        big = "A" * ((oc.MAX_IMAGE_BYTES // 3 + 10) * 4)
+        self.assertEqual(self.reject([{"role": "user", "content": [image_part(f"data:image/png;base64,{big}")]}]).code,
+                         "image_too_large")
+        many = [image_part() for _ in range(oc.MAX_IMAGES_PER_REQUEST + 1)]
+        self.assertEqual(self.reject([{"role": "user", "content": many}]).code, "too_many_images")
+
+    def test_images_outside_user_messages_or_without_a_final_user_turn_are_rejected(self):
+        self.assertEqual(self.reject([{"role": "system", "content": [image_part()]},
+                                      {"role": "user", "content": "x"}]).param,
+                         "messages[0].content[0].type")
+        self.assertEqual(self.reject([{"role": "user", "content": [image_part()]},
+                                      {"role": "assistant", "content": "ok"}]).param, "messages")

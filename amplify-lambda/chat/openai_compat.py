@@ -7,6 +7,8 @@ with an OpenAI-shaped 400 rather than silently ignored.
 
 Deliberately dependency-free so it can be unit tested without the Lambda runtime.
 """
+import base64
+import binascii
 import json
 import re
 import time
@@ -16,6 +18,17 @@ DEFAULT_TEMPERATURE = 1.0  # OpenAI's own default
 # Amplify requires max_tokens; OpenAI makes it optional. Downstream providers clamp
 # this to the selected model's output limit.
 DEFAULT_MAX_TOKENS = 4096
+
+# Image input (``image_url`` content parts). Mirrors pycommon.const.IMAGE_FILE_TYPES.
+IMAGE_MIME_TYPES = ("image/jpeg", "image/png", "image/gif", "image/webp")
+_MIME_ALIASES = {"image/jpg": "image/jpeg", "image/pjpeg": "image/jpeg", "image/x-png": "image/png"}
+_MIME_EXTENSIONS = {"image/jpeg": "jpg", "image/png": "png", "image/gif": "gif", "image/webp": "webp"}
+MAX_IMAGES_PER_REQUEST = 10
+MAX_IMAGE_BYTES = 5 * 1024 * 1024  # decoded size of one image
+# ``data:<mime>[;param=value]*;base64,<payload>``
+_DATA_URL = re.compile(r"^data:(?P<mime>[^;,]+)(?:;[^;,]*)*;base64,(?P<data>.*)$", re.DOTALL | re.IGNORECASE)
+IMAGE_PLACEHOLDER = "[Attached image: {name}]"
+DEFAULT_IMAGE_PROMPT = "See the attached image(s)."
 
 # Fields that are accepted as-is by this endpoint.
 _SUPPORTED_FIELDS = {
@@ -141,7 +154,45 @@ def delta_text(value):
     return ""
 
 
-def _flatten_content(content, index, role):
+def _parse_image_part(part, param):
+    """``{"type": "image_url", ...}`` -> ``{"mime": ..., "data": <base64 str>}``.
+
+    Only base64 ``data:`` URLs are accepted: the server never fetches remote URLs.
+    """
+    image_url = part.get("image_url")
+    url = image_url.get("url") if isinstance(image_url, dict) else image_url
+    if not isinstance(url, str) or not url.strip():
+        raise OpenAIRequestError("Image parts require 'image_url.url' to be a string.",
+                                 f"{param}.image_url.url", "invalid_type")
+    match = _DATA_URL.match(url.strip())
+    if not match:
+        raise _reject("Only base64 data URLs ('data:image/png;base64,...') are supported for images; "
+                      "remote image URLs are not fetched.", f"{param}.image_url.url", "unsupported_value")
+    mime = match.group("mime").strip().lower()
+    mime = _MIME_ALIASES.get(mime, mime)
+    if mime not in IMAGE_MIME_TYPES:
+        raise _reject(f"Image type '{mime}' is not supported; use one of: {', '.join(IMAGE_MIME_TYPES)}.",
+                      f"{param}.image_url.url", "unsupported_value")
+    data = re.sub(r"\s+", "", match.group("data"))
+    # Cheap size check before decoding.
+    if len(data) * 3 // 4 > MAX_IMAGE_BYTES + 3:
+        raise OpenAIRequestError(f"Images may be at most {MAX_IMAGE_BYTES // (1024 * 1024)} MB each.",
+                                 param=f"{param}.image_url.url", code="image_too_large")
+    try:
+        decoded = base64.b64decode(data, validate=True)
+    except (binascii.Error, ValueError):
+        raise OpenAIRequestError("Image data is not valid base64.", param=f"{param}.image_url.url",
+                                 code="invalid_image_data")
+    if not decoded:
+        raise OpenAIRequestError("Image data is empty.", param=f"{param}.image_url.url", code="invalid_image_data")
+    if len(decoded) > MAX_IMAGE_BYTES:
+        raise OpenAIRequestError(f"Images may be at most {MAX_IMAGE_BYTES // (1024 * 1024)} MB each.",
+                                 param=f"{param}.image_url.url", code="image_too_large")
+    return {"mime": mime, "data": data}
+
+
+def _flatten_content(content, index, role, images):
+    """Message content -> text. ``image_url`` parts are appended to ``images`` (user messages only)."""
     if content is None:
         if role == "assistant":
             return ""
@@ -156,24 +207,32 @@ def _flatten_content(content, index, role):
             if not isinstance(part, dict):
                 raise _reject("Content parts must be objects.", param, "invalid_type")
             part_type = part.get("type")
+            if part_type == "image_url":
+                if role != "user":
+                    raise _reject("Images are only supported in user messages.", f"{param}.type",
+                                  "unsupported_value")
+                image = _parse_image_part(part, param)
+                image["messageIndex"] = index
+                images.append(image)
+                continue
             if part_type != "text":
                 raise _reject(
-                    f"Content part type '{part_type}' is not supported; only 'text' parts are. "
-                    "Upload files/images separately and reference them with the 'dataSources' extension.",
+                    f"Content part type '{part_type}' is not supported; only 'text' and 'image_url' parts are.",
                     f"{param}.type", "unsupported_value")
             if not isinstance(part.get("text"), str):
                 raise _reject("Text content parts require a string 'text'.", f"{param}.text", "invalid_type")
             texts.append(part["text"])
         return "\n".join(texts)
-    raise _reject("Message content must be a string or an array of text parts.",
+    raise _reject("Message content must be a string or an array of content parts.",
                   f"messages[{index}].content", "invalid_type")
 
 
 def _translate_messages(messages):
+    """Validate/flatten messages. Returns ``(messages, images)``; images carry their source ``messageIndex``."""
     if not isinstance(messages, list) or not messages:
         raise OpenAIRequestError("'messages' must be a non-empty array.", param="messages",
                                  code="invalid_value")
-    translated = []
+    translated, images = [], []
     for index, message in enumerate(messages):
         param = f"messages[{index}]"
         if not isinstance(message, dict):
@@ -197,8 +256,36 @@ def _translate_messages(messages):
                 raise _reject(f"'{key}' on messages is not supported.", f"{param}.{key}")
             raise _reject(f"Unrecognized message argument supplied: {key}", f"{param}.{key}",
                           "unknown_parameter")
-        translated.append({"role": role, "content": _flatten_content(message.get("content"), index, role)})
-    return translated
+        translated.append({"role": role,
+                           "content": _flatten_content(message.get("content"), index, role, images)})
+        if len(images) > MAX_IMAGES_PER_REQUEST:
+            raise OpenAIRequestError(f"At most {MAX_IMAGES_PER_REQUEST} images are allowed per request.",
+                                     param=f"{param}.content", code="too_many_images")
+    return translated, images
+
+
+def _attach_images(messages, images):
+    """Name the images and bind them to the final user message, as the Amplify pipeline expects.
+
+    The pipeline only sends images that accompany the last message, so images from earlier turns are
+    moved there; the message they came from keeps a text placeholder naming the file.
+    Mutates ``messages`` and ``images``. Does nothing when there are no images.
+    """
+    if not images:
+        return
+    last = max((i for i, m in enumerate(messages) if m["role"] != "system"), default=None)
+    if last is None or messages[last]["role"] != "user":
+        raise OpenAIRequestError("When images are included, the final message must be a user message.",
+                                 param="messages", code="invalid_value")
+    for number, image in enumerate(images, start=1):
+        image["name"] = f"image_{number}.{_MIME_EXTENSIONS[image['mime']]}"
+        source = image.pop("messageIndex")
+        if source != last:
+            message = messages[source]
+            message["content"] = (message["content"] + "\n" if message["content"] else "") \
+                + IMAGE_PLACEHOLDER.format(name=image["name"])
+    if not messages[last]["content"].strip():
+        messages[last]["content"] = DEFAULT_IMAGE_PROMPT
 
 
 def _positive_int(value, param):
@@ -452,7 +539,8 @@ def parse_chat_completion_request(body):
         raise OpenAIRequestError("'assistantId' must be a non-empty string.", param="assistantId",
                                  code="invalid_type")
 
-    messages = _translate_messages(body.get("messages"))
+    messages, images = _translate_messages(body.get("messages"))
+    _attach_images(messages, images)
     json_mode, json_instruction = _translate_response_format(body.get("response_format"))
     if json_instruction:
         messages.append({"role": "system", "content": json_instruction})
@@ -462,6 +550,7 @@ def parse_chat_completion_request(body):
         "temperature": float(temperature),
         "max_tokens": max_tokens,
         "messages": messages,
+        "images": images,
         "dataSources": _translate_data_sources(body.get("dataSources", [])),
         "assistantId": assistant_id,
         "stream": bool(stream),
