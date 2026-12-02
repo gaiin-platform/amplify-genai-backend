@@ -3,6 +3,7 @@ from requests.auth import HTTPBasicAuth
 from pycommon.encoders import SafeDecimalEncoder
 
 from pycommon.decorators import required_env_vars
+from pycommon.exceptions import HTTPBadRequest
 from pycommon.dal.providers.aws.resource_perms import (
     DynamoDBOperation, S3Operation
 )
@@ -26,6 +27,7 @@ import ipaddress
 import socket
 from service.jobs import check_job_status, set_job_result
 from service.url_validator import validate_url
+from service.action_payload import ActionPayloadError, validate_action_payload
 
 dynamodb = boto3.resource("dynamodb")
 table = dynamodb.Table(os.environ["OP_LOG_DYNAMO_TABLE"])
@@ -100,11 +102,15 @@ def log_execution(current_user, data, code, message, result, metadata={}):
 
 
 def build_amplify_api_action(current_user, token, data, method="POST"):
+    operation = data["operationDefinition"]
+    payload = data["action"].get("payload", {})
+    validate_action_payload(payload, operation)
+
     base_url = os.environ.get("API_BASE_URL", None)
     if not base_url:
         raise ValueError("API_BASE_URL environment variable is not set")
 
-    endpoint = data["operationDefinition"]["url"]
+    endpoint = operation["url"]
     url = f"{base_url}{endpoint}"
 
     # SSRF protection: validate constructed URL
@@ -114,8 +120,6 @@ def build_amplify_api_action(current_user, token, data, method="POST"):
         raise ValueError(f"Request blocked by SSRF protection: {reason}")
 
     headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
-
-    payload = data["action"].get("payload", {})
 
     def send_request():
         if method.upper() == "GET":
@@ -378,7 +382,6 @@ def execute_custom_auto(event, context, current_user, name, data):
         # Log the conversation and message IDs
         action_name = nested_data.get("action", {}).get("name", "unknown")
         logger.info("Executing action: %s", action_name)
-        logger.debug("Payload keys: %s", list(nested_data.get('action', {}).get('payload', {}).keys()))
         logger.debug("Conversation ID: %s", conversation_id)
         logger.debug("Message ID: %s", message_id)
         logger.debug("Assistant ID: %s", assistant_id)
@@ -449,6 +452,8 @@ def execute_custom_auto(event, context, current_user, name, data):
             
             return {"success": False, "error": str(e)}
 
+    except ActionPayloadError as e:
+        raise HTTPBadRequest(str(e)) from e
     except Exception as e:
         error_result = {
             "success": False,
