@@ -299,11 +299,12 @@ def delete_assistant(event, context, current_user, name, data):
             except Exception as wf_err:
                 logger.warning("Could not delete workflow template %s (non-fatal): %s", workflow_template_id, wf_err)
 
-        # Who it was shared with, read before anything is deleted
+        # People it was shared with through the Share button. "Specific people" have no record on
+        # the assistant itself, and their path was already released above.
         recipients = []
         if not is_group_sys_user(data):
             try:
-                recipients = assistant_recipients(existing_assistant)
+                recipients = assistant_recipients(existing_assistant, include_path_users=False)
             except Exception as e:
                 logger.error("Error reading who has assistant %s: %s", assistant_public_id, e)
 
@@ -1122,8 +1123,11 @@ def assistant_file_keys(assistant_entry):
     return list(dict.fromkeys(key for key in keys if key))
 
 
-def assistant_recipients(assistant_entry):
-    """People the assistant is shared with: Share-button recipients and its "Specific people" list."""
+def assistant_recipients(assistant_entry, include_path_users=True):
+    """
+    People the assistant is shared with: Share-button recipients and, unless
+    include_path_users is False, its "Specific people" list.
+    """
     dynamodb = boto3.resource("dynamodb")
     public_id = assistant_entry["assistantId"]
     owner = assistant_entry.get("user")
@@ -1142,12 +1146,13 @@ def assistant_recipients(assistant_entry):
         query["ExclusiveStartKey"] = page["LastEvaluatedKey"]
 
     # "Specific people": the allow list on the assistant's restricted path
-    lookup_table = dynamodb.Table(os.environ["ASSISTANT_LOOKUP_DYNAMODB_TABLE"])
-    for item in lookup_table.query(
-        IndexName="AssistantIdIndex", KeyConditionExpression=Key("assistantId").eq(public_id)
-    ).get("Items", []):
-        if not item.get("public", False):
-            users.update(user for user in (item.get("accessTo") or {}).get("users", []) if user)
+    if include_path_users:
+        lookup_table = dynamodb.Table(os.environ["ASSISTANT_LOOKUP_DYNAMODB_TABLE"])
+        for item in lookup_table.query(
+            IndexName="AssistantIdIndex", KeyConditionExpression=Key("assistantId").eq(public_id)
+        ).get("Items", []):
+            if not item.get("public", False):
+                users.update(user for user in (item.get("accessTo") or {}).get("users", []) if user)
 
     users.discard(owner)
     return sorted(users)
