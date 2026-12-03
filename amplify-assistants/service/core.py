@@ -175,7 +175,7 @@ def extract_bedrock_kb_id(source):
 @required_env_vars({
     "ASSISTANTS_DYNAMODB_TABLE": [DynamoDBOperation.GET_ITEM, DynamoDBOperation.DELETE_ITEM],
     "ASSISTANT_LOOKUP_DYNAMODB_TABLE": [DynamoDBOperation.QUERY, DynamoDBOperation.DELETE_ITEM],
-    "OBJECT_ACCESS_DYNAMODB_TABLE": [DynamoDBOperation.GET_ITEM, DynamoDBOperation.DELETE_ITEM],
+    "OBJECT_ACCESS_DYNAMODB_TABLE": [DynamoDBOperation.GET_ITEM, DynamoDBOperation.DELETE_ITEM, DynamoDBOperation.QUERY],
 })
 @validated(op="delete")
 def delete_assistant(event, context, current_user, name, data):
@@ -299,12 +299,21 @@ def delete_assistant(event, context, current_user, name, data):
             except Exception as wf_err:
                 logger.warning("Could not delete workflow template %s (non-fatal): %s", workflow_template_id, wf_err)
 
+        # Who it was shared with, read before anything is deleted
+        recipients = []
+        if not is_group_sys_user(data):
+            try:
+                recipients = assistant_recipients(existing_assistant)
+            except Exception as e:
+                logger.error("Error reading who has assistant %s: %s", assistant_public_id, e)
+
         # Now delete the assistant itself
         delete_assistant_by_public_id(assistants_table, assistant_public_id)
-        # remove permissions
+        # remove permissions: the owner's, everyone it was shared with, and any the caller listed
         delete_assistant_permissions_by_public_id(
-            assistant_public_id, [current_user] + users_who_have_perms
+            assistant_public_id, list(dict.fromkeys([current_user] + recipients + users_who_have_perms))
         )
+        # Recipients' access to the files is left alone, so copies they made keep working
         delete_assistant_permissions_by_id(existing_assistant["id"], current_user)
         logger.info("Assistant %s and all associated paths deleted successfully.", assistant_public_id)
 
@@ -693,7 +702,8 @@ def get_assistant(assistant_id):
 )
 @required_env_vars({
     "ASSISTANTS_DYNAMODB_TABLE": [DynamoDBOperation.GET_ITEM, DynamoDBOperation.PUT_ITEM, DynamoDBOperation.QUERY],
-    "OBJECT_ACCESS_DYNAMODB_TABLE": [DynamoDBOperation.PUT_ITEM, DynamoDBOperation.GET_ITEM],
+    "OBJECT_ACCESS_DYNAMODB_TABLE": [DynamoDBOperation.PUT_ITEM, DynamoDBOperation.GET_ITEM, DynamoDBOperation.QUERY],
+    "ASSISTANT_LOOKUP_DYNAMODB_TABLE": [DynamoDBOperation.QUERY],
     "ASSISTANTS_ALIASES_DYNAMODB_TABLE": [DynamoDBOperation.PUT_ITEM, DynamoDBOperation.QUERY, DynamoDBOperation.UPDATE_ITEM],
 })
 @validated(op="create", support_polling=True)
@@ -1076,6 +1086,108 @@ def share_assistant(event, context, current_user, name, data):
         share_to_S3=share_to_s3,
         policy=policy,
     )
+
+
+# ── File access for people who have an assistant ─────────────────────────────────
+#
+# Copying an assistant checks that the copier can read every attached file. The Share
+# button grants recipients read on the files (share_assistant_with), but two other ways of
+# getting an assistant did not: the "Specific people" allow list on its path, and files the
+# owner attaches after it was shared. The helpers below grant read in those cases too.
+# File access given this way is never taken back (deleting the assistant leaves it).
+
+def _is_grantable_file(source):
+    source_id = (source or {}).get("id") or ""
+    return bool(source_id) and not source_id.startswith(("bedrock-kb://", "tag://", "http://", "https://")) \
+        and source.get("type") not in ("website/url", "website/sitemap")
+
+
+def assistant_file_keys(assistant_entry):
+    """Object-access keys of an assistant's files (attached and drive-integration files)."""
+    from service.drive_datasources import extract_drive_datasources
+
+    data = (assistant_entry or {}).get("data") or {}
+    sources = list((assistant_entry or {}).get("dataSources") or [])
+    try:
+        sources += extract_drive_datasources(data.get("integrationDriveData") or {})
+    except Exception as e:
+        logger.warning("Could not read drive data sources for file access: %s", e)
+    sources = [source for source in sources if _is_grantable_file(source)]
+    if not sources:
+        return []
+    keys = get_data_source_keys(copy.deepcopy(sources))
+    if not isinstance(keys, list):
+        logger.warning("Could not resolve file keys for assistant %s: %s", (assistant_entry or {}).get("assistantId"), keys)
+        return []
+    return list(dict.fromkeys(key for key in keys if key))
+
+
+def assistant_recipients(assistant_entry):
+    """People the assistant is shared with: Share-button recipients and its "Specific people" list."""
+    dynamodb = boto3.resource("dynamodb")
+    public_id = assistant_entry["assistantId"]
+    owner = assistant_entry.get("user")
+    users = set()
+
+    # Share button: a direct user record on the assistant's public id
+    object_access_table = dynamodb.Table(os.environ["OBJECT_ACCESS_DYNAMODB_TABLE"])
+    query = {"KeyConditionExpression": Key("object_id").eq(public_id)}
+    while True:
+        page = object_access_table.query(**query)
+        for record in page.get("Items", []):
+            if record.get("principal_type") == "user" and record.get("principal_id"):
+                users.add(record["principal_id"])
+        if "LastEvaluatedKey" not in page:
+            break
+        query["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+
+    # "Specific people": the allow list on the assistant's restricted path
+    lookup_table = dynamodb.Table(os.environ["ASSISTANT_LOOKUP_DYNAMODB_TABLE"])
+    for item in lookup_table.query(
+        IndexName="AssistantIdIndex", KeyConditionExpression=Key("assistantId").eq(public_id)
+    ).get("Items", []):
+        if not item.get("public", False):
+            users.update(user for user in (item.get("accessTo") or {}).get("users", []) if user)
+
+    users.discard(owner)
+    return sorted(users)
+
+
+def grant_file_read_access(grantor, users, keys):
+    """
+    Give each user read on each file key. Only files the grantor can share are granted
+    (owner or write, the same rule object-access applies), so nobody can pass on a file
+    they were only given read on. An existing record is never changed, so someone who
+    already has write or owner on a file keeps it.
+    """
+    users = [user for user in dict.fromkeys(users or []) if user and user != grantor]
+    if not users or not keys:
+        return
+    object_access_table = boto3.resource("dynamodb").Table(os.environ["OBJECT_ACCESS_DYNAMODB_TABLE"])
+    for key in keys:
+        grantor_record = object_access_table.get_item(Key={"object_id": key, "principal_id": grantor}).get("Item")
+        if not grantor_record or grantor_record.get("permission_level") not in ("owner", "write"):
+            logger.warning("%s cannot share file %s; not granting it", grantor, key)
+            continue
+        for user in users:
+            try:
+                object_access_table.put_item(
+                    Item={
+                        "object_id": key,
+                        "principal_id": user,
+                        "principal_type": "user",
+                        "object_type": "datasource",
+                        "permission_level": "read",
+                        "policy": "",
+                    },
+                    ConditionExpression="attribute_not_exists(principal_id)",
+                )
+            except ClientError as e:
+                if e.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                    logger.error("Error granting %s read on file %s: %s", user, key, e)
+            except Exception as e:
+                logger.error("Error granting %s read on file %s: %s", user, key, e)
+    logger.info("Granted read on %s file(s) to %s user(s)", len(keys), len(users))
 
 
 def share_assistant_with(
@@ -1690,6 +1802,17 @@ def create_or_update_assistant(
 
             # Update the latest alias to point to the new version
             update_assistant_latest_alias(assistant_public_id, new_item["id"], new_version)
+
+            # Files attached in this edit: give them to the people the assistant is already
+            # shared with, so they can still copy it. Group assistants rely on group membership.
+            if not is_group_user:
+                try:
+                    previous_keys = set(assistant_file_keys(existing_assistant))
+                    added_keys = [key for key in assistant_file_keys(new_item) if key not in previous_keys]
+                    if added_keys:
+                        grant_file_read_access(user_that_owns_the_assistant, assistant_recipients(new_item), added_keys)
+                except Exception as e:
+                    logger.error("Error granting recipients access to new files of %s: %s", assistant_public_id, e)
 
             # print(f"Indexing assistant {new_item['id']} for RAG")
 

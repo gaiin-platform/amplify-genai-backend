@@ -491,7 +491,7 @@ def lookup_assistant_path(event, context, current_user, name, data):
 @required_env_vars({
     "ASSISTANTS_DYNAMODB_TABLE": [DynamoDBOperation.QUERY, DynamoDBOperation.PUT_ITEM],
     "ASSISTANT_LOOKUP_DYNAMODB_TABLE": [DynamoDBOperation.GET_ITEM, DynamoDBOperation.PUT_ITEM, DynamoDBOperation.QUERY, DynamoDBOperation.UPDATE_ITEM],
-    "OBJECT_ACCESS_DYNAMODB_TABLE": [DynamoDBOperation.PUT_ITEM],
+    "OBJECT_ACCESS_DYNAMODB_TABLE": [DynamoDBOperation.PUT_ITEM, DynamoDBOperation.GET_ITEM],
     "ASSISTANTS_ALIASES_DYNAMODB_TABLE": [DynamoDBOperation.PUT_ITEM, DynamoDBOperation.QUERY, DynamoDBOperation.UPDATE_ITEM],
     "LAYERED_ASSISTANTS_DYNAMODB_TABLE": [DynamoDBOperation.QUERY],
 })
@@ -709,6 +709,15 @@ def add_assistant_path(event, context, current_user, name, data):
 
         # Update the latest alias to point to the new version
         update_assistant_latest_alias(assistant_id, new_item["id"], new_version)
+
+        # "Specific people" get read on the files, the same as people shared with through the
+        # Share button, so they can copy the assistant. Public paths grant nobody here.
+        if not is_public and users:
+            try:
+                from service.core import assistant_file_keys, grant_file_read_access
+                grant_file_read_access(current_user, users, assistant_file_keys(existing_assistant))
+            except Exception as e:
+                logger.error("Error granting file access for path '%s': %s", ast_path, e)
 
         # Now that we've successfully saved the new path, remove ALL previous paths for this assistant except the new one
         try:
