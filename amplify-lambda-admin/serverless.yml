@@ -577,3 +577,5 @@ resources:
         Name:
           Fn::Sub: "${sls:stage}-CriticalErrorsQueueArn"
 
+
+# Temporary line to test the deploy pipeline. Will be reverted before merge.
