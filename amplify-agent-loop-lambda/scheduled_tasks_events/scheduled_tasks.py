@@ -366,14 +366,12 @@ class TasksMessageHandler(MessageHandler):
                 operation = action.get("operation", {})
                 defined_tool_parameters = action.get("parameters", {})
 
-                logger.debug(f"Defined tool parameters: {defined_tool_parameters}")
-
                 bindings = {
-                    k: v for k, v in defined_tool_parameters.items() if v["value"] != ""
+                    k: v for k, v in defined_tool_parameters.items()
+                    if v.get("mode") == "manual" or v.get("value") != ""
                 }
 
                 operation["bindings"] = bindings
-                logger.debug(f"Operation: {operation}")
                 operations.append(operation)
 
             return {"operations": operations}
