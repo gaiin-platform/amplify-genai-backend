@@ -377,13 +377,19 @@ def ocr_office_pictures(markdown, key, file_content, prefetch=None, account_data
     return enriched
 
 
-def can_reuse_processed_document(hash_item, force_reprocess, rag_enabled, embedding_done):
+def can_reuse_processed_document(hash_item, force_reprocess, rag_enabled, embedding_done, text_content_key=None):
     """True when the stored text of an earlier upload of the same content can be used as it is.
 
     A RAG-on upload also needs its embeddings finished (``embedding_done`` is only called then). A RAG-off upload never
     creates embeddings, so waiting for them would send an identical file through extraction and OCR again every time.
+
+    When ``text_content_key`` is given, the stored text must already be at that key. This upload's pointer row is written
+    to it before this check runs, so reusing text that lives elsewhere (a legacy ``global/`` copy) would leave the pointer
+    aimed at a ``global2/`` object that is never written, and chat would fail with NoSuchKey.
     """
     if not hash_item or force_reprocess or not hash_item.get("textLocationKey") or not hash_item.get("textLocationBucket"):
+        return False
+    if text_content_key and hash_item["textLocationKey"] != text_content_key:
         return False
     return True if not rag_enabled else bool(embedding_done())
 
@@ -1210,7 +1216,7 @@ def process_document_for_rag(event, context):
                     # Already processed, not a force reprocess, and either embedding finished or this upload does not use
                     # embeddings at all (RAG off): the stored text is reused instead of extracting (and OCR-ing) it again.
                     existing_text = None
-                    if can_reuse_processed_document(dochash_resposne.get("Item"), force_reprocess, rag_enabled, lambda: is_embedding_successful(key)):
+                    if can_reuse_processed_document(dochash_resposne.get("Item"), force_reprocess, rag_enabled, lambda: is_embedding_successful(key), text_content_key):
                         text_bucket = dochash_resposne.get("Item").get("textLocationBucket")
                         text_key = dochash_resposne.get("Item").get("textLocationKey")
                         logger.info("Getting existing text from %s/%s", text_bucket, text_key)
