@@ -158,4 +158,3 @@ npm run dev
 - **Bugs and concrete requests for the backend:** open an [issue](https://github.com/gaiin-platform/amplify-genai-backend/issues) in this repository.
 - **Contributing code:** read the [contributing guide](https://github.com/gaiin-platform/.github/blob/main/CONTRIBUTING.md). Pull requests target `dev`.
 - **Security vulnerabilities:** do not post publicly; see the [security policy](https://github.com/gaiin-platform/.github/blob/main/SECURITY.md).
-- **Anything else:** email amplify@vanderbilt.edu.
