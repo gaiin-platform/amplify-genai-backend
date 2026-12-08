@@ -21,7 +21,7 @@ name: Deploy Dev (create change sets)
 
 on:
   push:
-    branches: [dev, ci/deploy-dev-changesets]   # TEMPORARY, for the guardrail test only
+    branches: [dev]
   pull_request:
     branches: [dev]
   workflow_dispatch:
@@ -412,24 +412,6 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
           overwrite: true
-
-      # TEMPORARY, for the guardrail test only. Reverted before merge.
-      # Removes this run's test change set and the leftover from the first test,
-      # so no test change set stays on the stack. It can only run on a test run.
-      - name: TEMPORARY remove test change sets
-        if: ${{ !cancelled() && github.event_name != 'pull_request' && steps.cs.outputs.test == 'true' }}
-        env:
-          CS: ${{ steps.cs.outputs.cs }}
-          STACK: ${{ steps.cs.outputs.stack }}
-        run: |
-          set -uo pipefail
-          for name in "$CS" "gha-46686560687-1-c7e8050"; do
-            if aws cloudformation delete-change-set --stack-name "$STACK" --change-set-name "$name"; then
-              echo "- Temporary test step: deleted change set \`$name\` on \`$STACK\`" >> "$GITHUB_STEP_SUMMARY"
-            else
-              echo "- Temporary test step: could not delete \`$name\` on \`$STACK\` (it may already be gone)" >> "$GITHUB_STEP_SUMMARY"
-            fi
-          done
 
   # ---------------------------------------------------------------------------
   # 3. Summary: every change set of this run in one table, in execution order.
