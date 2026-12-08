@@ -5,18 +5,27 @@ Used by .github/workflows/deploy-dev.yml. It never calls AWS, so it can be run
 and tested against saved JSON files (see tests/samples/):
 
     python3 .github/scripts/analyze_changeset.py analyze \
-        --changeset tests/samples/remove.json --service amplify-lambda-admin
+        --changeset .github/scripts/tests/samples/remove.json --service amplify-lambda-admin
 
-Two commands:
+Commands:
   analyze   One change set -> Markdown for the job summary plus a small result JSON.
   overview  All result JSON files of a run -> one table in execution order.
+  stale     list-change-sets JSON -> names of older pipeline change sets to delete.
 
-A resource change is flagged as destructive when
+Warning levels. A resource change is "destructive" when
   * Action is "Remove", or
   * Action is "Modify" and Replacement is "True" or "Conditional"
     (a replacement deletes the resource and creates a new, empty one).
-Resource types listed under "ignored_resource_types" in deploy-config.json are
-never flagged. That list is the single place to add known noise.
+
+Every destructive change is RED unless one of two narrow rules in
+deploy-config.json applies:
+  * conditional_replacement_noise: resource types that report
+    Replacement "Conditional" on every deploy. A change is demoted to a note
+    only when its type is listed AND it is a Modify with Replacement
+    "Conditional". A Remove or a Replacement "True" is never demoted.
+  * always_ignored_removals: resource types whose Remove is expected on every
+    deploy (AWS::ApiGateway::Deployment).
+Both lists need exact type names. Wildcards are rejected.
 """
 
 from __future__ import annotations
@@ -30,19 +39,41 @@ from urllib.parse import quote
 DEFAULT_CONFIG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "deploy-config.json")
 
 NO_CHANGE_MARKERS = ("didn't contain changes", "no updates are to be performed")
-REPLACEMENT_RISKY = ("True", "Conditional")
+PIPELINE_PREFIX = "gha-"
+TEST_PREFIX = "gha-test-"
+MAX_COMMITS_SHOWN = 20
 
 
-def load_ignored_types(config_path: str = DEFAULT_CONFIG) -> list[str]:
+def load_rules(config_path: str = DEFAULT_CONFIG) -> dict:
+    """Read the two exception lists and refuse anything that is not an exact type name."""
     with open(config_path, encoding="utf-8") as handle:
-        return list(json.load(handle).get("ignored_resource_types", []))
+        config = json.load(handle)
+    rules = {
+        "noise": dict(config.get("conditional_replacement_noise", {})),
+        "ignored_removals": dict(config.get("always_ignored_removals", {})),
+    }
+    for name, types in rules.items():
+        for resource_type in types:
+            if "*" in resource_type or "?" in resource_type or "::" not in resource_type:
+                raise ValueError(
+                    f"deploy-config.json: '{resource_type}' is not allowed in {name}. "
+                    "Use exact resource type names, never wildcards."
+                )
+    return rules
 
 
-def is_destructive(change: dict) -> bool:
+def classify(change: dict, rules: dict) -> str | None:
+    """Return 'red', 'noise', 'ignored', or None when the change is not destructive."""
     action = change.get("Action")
+    replacement = change.get("Replacement")
+    resource_type = change.get("ResourceType", "")
     if action == "Remove":
-        return True
-    return action == "Modify" and change.get("Replacement") in REPLACEMENT_RISKY
+        return "ignored" if resource_type in rules["ignored_removals"] else "red"
+    if action == "Modify" and replacement == "True":
+        return "red"
+    if action == "Modify" and replacement == "Conditional":
+        return "noise" if resource_type in rules["noise"] else "red"
+    return None
 
 
 def console_url(stack_id: str | None, change_set_id: str | None) -> str | None:
@@ -60,7 +91,25 @@ def console_url(stack_id: str | None, change_set_id: str | None) -> str | None:
     )
 
 
-def analyze(changeset: dict, service: str, ignored_types: list[str]) -> dict:
+def parse_commits(text: str) -> list[dict]:
+    """Parse `git log --format=%h%x09%cI%x09%an%x09%s` output."""
+    commits = []
+    for line in text.splitlines():
+        parts = line.split("\t", 3)
+        if len(parts) == 4 and parts[0]:
+            commits.append({"sha": parts[0], "date": parts[1][:10], "author": parts[2], "subject": parts[3]})
+    return commits
+
+
+def analyze(
+    changeset: dict,
+    service: str,
+    rules: dict,
+    source_ref: str | None = None,
+    is_test: bool = False,
+    stack_updated: str | None = None,
+    commits: list[dict] | None = None,
+) -> dict:
     """Reduce a describe-change-set response to what a reviewer needs."""
     status = changeset.get("Status", "UNKNOWN")
     reason = changeset.get("StatusReason") or ""
@@ -79,26 +128,28 @@ def analyze(changeset: dict, service: str, ignored_types: list[str]) -> dict:
         outcome = "failed"
 
     counts = {"Add": 0, "Modify": 0, "Remove": 0, "Other": 0}
-    rows, destructive, ignored = [], [], []
+    rows, destructive, demoted, ignored = [], [], [], []
     for change in changes:
         action = change.get("Action", "Unknown")
         counts[action if action in counts else "Other"] += 1
+        level = classify(change, rules)
         row = {
             "action": action,
             "replacement": change.get("Replacement") or "-",
             "resource_type": change.get("ResourceType", "Unknown"),
             "logical_id": change.get("LogicalResourceId", "Unknown"),
-            "physical_id": change.get("PhysicalResourceId") or "",
+            "level": level or "normal",
+            "destructive": level == "red",
         }
-        row["destructive"] = False
-        if is_destructive(change):
-            if row["resource_type"] in ignored_types:
-                ignored.append(row)
-            else:
-                row["destructive"] = True
-                destructive.append(row)
+        if level == "red":
+            destructive.append(row)
+        elif level == "noise":
+            demoted.append(row)
+        elif level == "ignored":
+            ignored.append(row)
         rows.append(row)
 
+    commits = commits or []
     return {
         "service": service,
         "stack_name": changeset.get("StackName"),
@@ -109,16 +160,25 @@ def analyze(changeset: dict, service: str, ignored_types: list[str]) -> dict:
         "aws_status": status,
         "aws_status_reason": reason,
         "outcome": outcome,
+        "source_ref": source_ref,
+        "is_test": bool(is_test),
         "counts": counts,
         "total_changes": len(rows),
         "destructive": destructive,
+        "demoted": demoted,
         "ignored_destructive": ignored,
         "changes": rows,
+        "stack_last_updated": stack_updated,
+        "commits_since_update": commits[:MAX_COMMITS_SHOWN],
+        "commits_since_update_total": len(commits),
     }
 
 
 def _cell(value) -> str:
-    return str(value).replace("|", "\\|").replace("\n", " ")
+    text = str(value).replace("\r", " ").replace("\n", " ")
+    for char in ("\\", "|", "<", ">", "`", "*", "_", "[", "]", "@", "#"):
+        text = text.replace(char, "\\" + char)
+    return text
 
 
 def _describe(row: dict) -> str:
@@ -126,9 +186,28 @@ def _describe(row: dict) -> str:
     return f"`{row['logical_id']}` ({row['resource_type']}): {what}"
 
 
+def _type_counts(rows: list[dict]) -> list[str]:
+    totals: dict[str, int] = {}
+    for row in rows:
+        totals[row["resource_type"]] = totals.get(row["resource_type"], 0) + 1
+    return [f"{count} x {resource_type}" for resource_type, count in sorted(totals.items())]
+
+
+def _test_banner(source_ref: str | None) -> list[str]:
+    return [
+        "> [!WARNING]",
+        "> **TEST change set. Do not execute it.**",
+        f"> It was built from `{source_ref or 'an unknown ref'}`, not from `dev`. "
+        f"Its name starts with `{TEST_PREFIX}`.",
+        "",
+    ]
+
+
 def render_summary(result: dict) -> str:
     """Markdown for one service, written to the GitHub job summary."""
     lines = [f"### `{result['service']}` → stack `{result['stack_name']}`", ""]
+    if result.get("is_test"):
+        lines += _test_banner(result.get("source_ref"))
 
     if result["outcome"] == "no_changes":
         lines += ["No changes. There is nothing to review or execute for this service.", ""]
@@ -158,35 +237,79 @@ def render_summary(result: dict) -> str:
     count_text = f"Add {counts['Add']}, Modify {counts['Modify']}, Remove {counts['Remove']}"
     if counts["Other"]:
         count_text += f", Other {counts['Other']}"
-    lines += [
-        f"**Change set:** `{result['change_set_name']}`  {link}",
-        "",
-        f"**Changes:** {count_text}",
-        "",
-        "| Action | Replacement | Resource type | Logical ID |",
-        "|---|---|---|---|",
-    ]
+    lines += [f"**Change set:** `{result['change_set_name']}`  {link}", "", f"**Changes:** {count_text}", ""]
+
+    demoted = result.get("demoted") or []
+    if demoted:
+        lines += [
+            "> [!NOTE]",
+            f"> {len(demoted)} change(s) show Replace (Conditional) on resource types that report it on every deploy. "
+            "They are not expected to be replaced. See `conditional_replacement_noise` in deploy-config.json.",
+        ]
+        lines += [f"> - {entry}" for entry in _type_counts(demoted)]
+        lines.append("")
+
+    lines += ["| Action | Replacement | Resource type | Logical ID |", "|---|---|---|---|"]
     ordered = sorted(result["changes"], key=lambda row: not row["destructive"])
     for row in ordered:
         action = f"**{row['action']}**" if row["destructive"] else row["action"]
         lines.append(
-            f"| {_cell(action)} | {_cell(row['replacement'])} | {_cell(row['resource_type'])} | `{_cell(row['logical_id'])}` |"
+            f"| {action} | {_cell(row['replacement'])} | {_cell(row['resource_type'])} | `{row['logical_id']}` |"
         )
     lines.append("")
 
     if result["ignored_destructive"]:
         types = sorted({row["resource_type"] for row in result["ignored_destructive"]})
         lines += [
-            f"Not flagged (known noise, see `ignored_resource_types` in deploy-config.json): {', '.join(types)}",
+            f"Not flagged (expected on every deploy, see `always_ignored_removals` in deploy-config.json): {', '.join(types)}",
             "",
         ]
-    lines += ["Nothing has been executed. Review the change set, then execute it from the AWS Console.", ""]
+
+    lines += _render_commits(result)
+    lines += [
+        "This run did not execute the change set. Review it, then execute it from the AWS Console.",
+        "",
+    ]
     return "\n".join(lines)
+
+
+def _render_commits(result: dict) -> list[str]:
+    """Commits that touched this service since its stack was last updated."""
+    updated = result.get("stack_last_updated")
+    if not updated:
+        return []
+    shown = result.get("commits_since_update") or []
+    total = result.get("commits_since_update_total", len(shown))
+    lines = [f"#### Commits since this stack was last updated ({_cell(updated)})", ""]
+    if not shown:
+        lines += [
+            "No commit touched this service or the shared paths since then. "
+            "If the table above still lists changes, check with the team before executing.",
+            "",
+        ]
+        return lines
+    lines += [
+        "Executing this change set deploys all of these, not only the latest push:",
+        "",
+    ]
+    lines += [f"- `{c['sha']}` {c['date']} {_cell(c['author'])}: {_cell(c['subject'])}" for c in shown]
+    if total > len(shown):
+        lines.append(f"- and {total - len(shown)} more")
+    lines += [
+        "",
+        "The list uses the stack's last update time in CloudFormation, so a deploy from a laptop also resets it.",
+        "",
+    ]
+    return lines
 
 
 def render_overview(order: list[str], results: dict[str, dict]) -> str:
     """One table for the whole run, in the order the change sets should be executed."""
     lines = ["## Change sets created by this run", ""]
+    tests = [results[name] for name in order if name in results and results[name].get("is_test")]
+    if tests:
+        lines += _test_banner(tests[0].get("source_ref"))
+
     flagged = [results[name] for name in order if name in results and results[name]["destructive"]]
     if flagged:
         total = sum(len(result["destructive"]) for result in flagged)
@@ -199,8 +322,8 @@ def render_overview(order: list[str], results: dict[str, dict]) -> str:
         lines.append("")
 
     lines += [
-        "| # | Service | Stack | Change set | Add | Modify | Remove | Deletes or replacements |",
-        "|---|---|---|---|---|---|---|---|",
+        "| # | Service | Stack | Change set | Add | Modify | Remove | Deletes or replacements | Known noise |",
+        "|---|---|---|---|---|---|---|---|---|",
     ]
     step = 0
     pending = 0
@@ -208,13 +331,13 @@ def render_overview(order: list[str], results: dict[str, dict]) -> str:
         result = results.get(name)
         if result is None:
             pending += 1
-            lines.append(f"| | `{name}` | | Not created (job failed or did not run) | | | | |")
+            lines.append(f"| | `{name}` | | Not created (job failed or did not run) | | | | | |")
         elif result["outcome"] == "no_changes":
-            lines.append(f"| | `{name}` | `{result['stack_name']}` | No changes | 0 | 0 | 0 | |")
+            lines.append(f"| | `{name}` | `{result['stack_name']}` | No changes | 0 | 0 | 0 | | |")
         elif result["outcome"] == "failed":
             pending += 1
             lines.append(
-                f"| | `{name}` | `{result['stack_name']}` | Failed: {_cell(result['aws_status_reason'])} | | | | |"
+                f"| | `{name}` | `{result['stack_name']}` | Failed: {_cell(result['aws_status_reason'])} | | | | | |"
             )
         else:
             step += 1
@@ -225,13 +348,15 @@ def render_overview(order: list[str], results: dict[str, dict]) -> str:
             warn = f"**{len(result['destructive'])}**" if result["destructive"] else "0"
             lines.append(
                 f"| {step} | `{name}` | `{result['stack_name']}` | {name_cell} | "
-                f"{counts['Add']} | {counts['Modify']} | {counts['Remove']} | {warn} |"
+                f"{counts['Add']} | {counts['Modify']} | {counts['Remove']} | {warn} | {len(result.get('demoted') or [])} |"
             )
     lines.append("")
 
-    if step:
+    if step and tests:
+        lines += ["These are test change sets. Do not execute them.", ""]
+    elif step:
         lines += [
-            "**Nothing has been executed.** To deploy, open each link, review the changes and choose "
+            "**This run did not execute any change set.** To deploy, open each link, review the changes and choose "
             "*Execute change set*. Follow the numbered order, because later services depend on earlier ones.",
             "",
         ]
@@ -240,6 +365,23 @@ def render_overview(order: list[str], results: dict[str, dict]) -> str:
     if pending:
         lines += [f"{pending} service(s) have no change set. See the failed job for details.", ""]
     return "\n".join(lines)
+
+
+def select_stale(names: list[str], current: str, is_test: bool) -> list[str]:
+    """Older pipeline change sets that this run may delete.
+
+    Runs from dev only delete dev change sets, and test runs only delete test
+    change sets, so a run from a feature branch can never remove the change
+    set someone is about to execute. Change sets made by people are never
+    selected.
+    """
+    stale = []
+    for name in names:
+        if name == current or not name.startswith(PIPELINE_PREFIX):
+            continue
+        if name.startswith(TEST_PREFIX) == bool(is_test):
+            stale.append(name)
+    return stale
 
 
 def _write(path: str | None, text: str, append: bool = False) -> None:
@@ -258,6 +400,10 @@ def main(argv: list[str] | None = None) -> int:
     one.add_argument("--changeset", required=True, help="describe-change-set JSON file")
     one.add_argument("--service", required=True, help="service folder name")
     one.add_argument("--config", default=DEFAULT_CONFIG)
+    one.add_argument("--source-ref", help="git ref the change set was built from")
+    one.add_argument("--test", action="store_true", help="mark as a test change set (not built from dev)")
+    one.add_argument("--stack-updated", help="when the stack was last updated (ISO time)")
+    one.add_argument("--commits-file", help="git log output: sha, date, author, subject separated by tabs")
     one.add_argument("--summary-out", help="append Markdown here (default: stdout)")
     one.add_argument("--result-out", help="write the result JSON here")
 
@@ -266,12 +412,29 @@ def main(argv: list[str] | None = None) -> int:
     many.add_argument("--order", required=True, help="JSON list of services in execution order")
     many.add_argument("--summary-out", help="append Markdown here (default: stdout)")
 
+    old = commands.add_parser("stale", help="print older pipeline change sets that may be deleted")
+    old.add_argument("--list", required=True, help="`aws cloudformation list-change-sets` JSON file")
+    old.add_argument("--current", required=True, help="name of the change set this run created")
+    old.add_argument("--test", action="store_true", help="this run is a test run (not from dev)")
+
     args = parser.parse_args(argv)
 
     if args.command == "analyze":
         with open(args.changeset, encoding="utf-8") as handle:
             changeset = json.load(handle)
-        result = analyze(changeset, args.service, load_ignored_types(args.config))
+        commits = []
+        if args.commits_file and os.path.isfile(args.commits_file):
+            with open(args.commits_file, encoding="utf-8", errors="replace") as handle:
+                commits = parse_commits(handle.read())
+        result = analyze(
+            changeset,
+            args.service,
+            load_rules(args.config),
+            source_ref=args.source_ref,
+            is_test=args.test,
+            stack_updated=args.stack_updated,
+            commits=commits,
+        )
         if args.result_out:
             _write(args.result_out, json.dumps(result, indent=2) + "\n")
         _write(args.summary_out, render_summary(result) + "\n", append=True)
@@ -282,6 +445,14 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 1
+        return 0
+
+    if args.command == "stale":
+        with open(args.list, encoding="utf-8") as handle:
+            summaries = json.load(handle).get("Summaries") or []
+        names = [item.get("ChangeSetName", "") for item in summaries]
+        for name in select_stale(names, args.current, args.test):
+            print(name)
         return 0
 
     order = json.loads(args.order)

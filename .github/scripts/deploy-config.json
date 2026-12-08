@@ -26,7 +26,30 @@
     "package-lock.json",
     "serverless-compose.yml"
   ],
-  "ignored_suffixes": [".md"],
-  "ignored_dirs": ["docs"],
-  "ignored_resource_types": ["AWS::ApiGateway::Deployment"]
+  "ignored_suffixes": [
+    ".md"
+  ],
+  "ignored_dirs": [
+    "docs"
+  ],
+  "always_ignored_removals": {
+    "AWS::ApiGateway::Deployment": "Serverless creates a new Deployment with a timestamped ID on every deploy and removes the old one."
+  },
+  "conditional_replacement_noise": {
+    "AWS::Lambda::Permission": "Refers to its function by ARN. CloudFormation cannot confirm the ARN is unchanged until execution, so it reports Conditional on every deploy.",
+    "Custom::ParamStorePopulate": "Re-runs on every deploy by design (TriggerHash is ${sls:instanceId}) and refers to its function by ARN.",
+    "Custom::AgentCoreWebSearch": "Re-runs on every deploy by design (TriggerHash is ${sls:instanceId}) and refers to its function by ARN."
+  },
+  "var_file_public_keys": [
+    "DEP_NAME",
+    "DEP_REGION",
+    "AWS_ACCOUNT_ID",
+    "CHANGE_SET_BOOLEAN",
+    "LOG_LEVEL",
+    "IDP_PREFIX",
+    "API_VERSION",
+    "ASSISTANTS_OPENAI_PROVIDER",
+    "EMBEDDING_PURPOSE",
+    "WEB_SEARCH_AGENTCORE_REGION"
+  ]
 }
