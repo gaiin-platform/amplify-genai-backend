@@ -13,6 +13,7 @@ This is a deliberate change from the original assignment, which had the pipeline
 | Pull request from Dependabot or a fork | Detection only. Validation is skipped, because these runs get no Environment secrets |
 | Manual run (`workflow_dispatch`) from `dev` | Create change sets for the services you type in, or `all` |
 | Any run from another branch | A test run. See "Test change sets" below |
+| A manual service changed | The run says so at the top and leaves it out. See "Manual services" below |
 
 The run has three jobs.
 
@@ -23,11 +24,12 @@ The run has three jobs.
 ## How to review and execute a change set
 
 1. Open the workflow run in the **Actions** tab and scroll to the summary.
-2. Read the **Change sets created by this run** table. A red caution block at the top means something will be deleted or replaced.
-3. Read **Commits since this stack was last updated** for the service. A change set compares the whole service with the live stack, so it also contains earlier changes that nobody executed.
-4. Click the change set link for row 1. It opens the change set in the AWS Console. The name starts with `gha-`.
-5. Review the changes, then choose **Execute change set**.
-6. Wait for the stack to reach `UPDATE_COMPLETE`, then continue with the next numbered row.
+2. If the top of the summary says a manual service was left out, deploy that service by hand first. Other services depend on it.
+3. Read the **Change sets created by this run** table. A red caution block at the top means something will be deleted or replaced.
+4. Read **Commits since this stack was last updated** for the service. A change set compares the whole service with the live stack, so it also contains earlier changes that nobody executed.
+5. Click the change set link for row 1. It opens the change set in the AWS Console. The name starts with `gha-`.
+6. Review the changes, then choose **Execute change set**.
+7. Wait for the stack to reach `UPDATE_COMPLETE`, then continue with the next numbered row.
 
 Rows without a number need no action. If you decide not to deploy, do nothing. The next run for that service replaces the change set.
 
@@ -63,6 +65,19 @@ Only runs from the `dev` branch create change sets that are meant to be executed
 * Cleanup is separate in both directions. A test run only deletes older `gha-test-*` change sets, and a run from `dev` only deletes older `gha-*` ones. A test can never remove the change set someone is about to execute.
 
 Change sets created by people are never touched.
+
+## Manual services
+
+Services under `manual_services` in `deploy-config.json` are still deployed by hand. The pipeline never packages them or creates a change set for them. When one of them is part of a run, the detect summary and a run annotation say so, and tell the reviewer to deploy it first.
+
+`amplify-lambda` is the only one today. Its domain manager plugin reads the custom domain from API Gateway before every deploy and re-sends the base path mapping after it, and the pipeline role has no API Gateway access. To bring it into the pipeline:
+
+1. Give the `development` role API Gateway `GET` on the custom domain and its base path mappings, and `PATCH` on its base path mapping.
+2. Make `autoDomain` and `createRoute53Record` in `amplify-lambda/serverless.yml` CI-switchable, the same way `prune.automatic` is in `amplify-assistants`, so the pipeline never creates a domain or writes to Route 53.
+3. Remove the entry from `manual_services`.
+4. Run it once from a test branch. Its extra `markitdown.sh` build step has not been tried in CI.
+
+The plugin cannot simply be disabled in CI. Its three outputs (`DomainName`, `DistributionDomainName`, `HostedZoneId`) are part of the template, so a change set built without it would remove them, and output changes do not appear in the list of resource changes.
 
 ## Change detection rules
 
@@ -111,7 +126,6 @@ If any of these appear and you do not understand why, do not approve the run.
 * CloudFormation on `amplify-<dep>-*-dev` stacks: describe stacks, resources and templates, validate templates, and create, describe, list and delete change sets
 * S3 on the Serverless deployment buckets: read and write objects, and read the bucket settings that the deployment-bucket plugin compares (encryption, versioning, acceleration, tags, public access block)
 * SSM: read parameters under `/amplify/dev/`
-* API Gateway, for `amplify-lambda` only: `GET` on the custom domain and its base path mappings, and `PATCH` on its base path mapping. See "What still runs outside the change set"
 * **Explicit deny:** `cloudformation:ExecuteChangeSet`, `cloudformation:UpdateStack`, `cloudformation:DeleteStack`
 
 **Role for `development-pr`.** Read-only: SSM parameters under `/amplify/dev/`. Confirmed sufficient for `sls package` on `amplify-lambda-admin`.
@@ -133,11 +147,9 @@ The changesets plugin only replaces the stack update. Everything else in `sls de
 |---|---|---|---|
 | Artifact upload (Serverless itself) | All | Uploads code and template to the deployment bucket and removes deployment folders older than the last five | Runs. It is how the change set gets its template |
 | `serverless-deployment-bucket` | `chat-billing`, `embedding`, `object-access` | Creates the deployment bucket if it is missing and corrects its settings if they differ from the config | Runs. Read-only when the bucket already matches |
-| `serverless-prune-plugin` | `amplify-lambda`, `amplify-assistants`, `embedding` (the others list the plugin without enabling it) | After the deploy command, deletes old Lambda layer versions, before anyone has executed the change set | **Switched off in CI** with `--param="pruneAutomatic=false"`. Manual deploys still prune |
-| `serverless-domain-manager` | `amplify-lambda` | Before: creates the custom domain if missing, upserts the Route 53 record, and adds three exported outputs to the template. After: creates or re-sends the base path mapping | **Lookup only in CI** with `--param="domainAutoCreate=false"`: no domain creation and no Route 53. It still reads the domain and re-sends the base path mapping |
+| `serverless-prune-plugin` | `amplify-lambda`, `amplify-assistants`, `embedding` (the others list the plugin without enabling it) | After the deploy command, deletes old Lambda layer versions, before anyone has executed the change set | **Switched off in CI** for `amplify-assistants` and `embedding` with `--param="pruneAutomatic=false"`. Manual deploys still prune |
+| `serverless-domain-manager` | `amplify-lambda` | Before: creates the custom domain if missing, upserts the Route 53 record, and adds three exported outputs to the template. After: creates or re-sends the base path mapping | **Never runs in the pipeline**, because `amplify-lambda` is a manual service |
 | Custom resources (`Custom::ParamStorePopulate` and others) | Most services | Run only when a change set is executed | Not run by the pipeline |
-
-The domain manager cannot simply be disabled in CI. Its three outputs (`DomainName`, `DistributionDomainName`, `HostedZoneId`) are part of the template, so a change set built without it would remove them, and output changes do not appear in the list of resource changes.
 
 ## Testing the scripts offline
 
@@ -169,11 +181,13 @@ python3 .github/scripts/analyze_changeset.py analyze \
 | Undeployed commits | Listed from the stack's `LastUpdatedTime` | The pipeline has no record of what was executed, and CloudFormation does |
 | Var file | Environment secret, base64 encoded | Simplest option that keeps the file out of the repo. Secrets Manager is the alternative if rotation or audit is needed |
 | Ordering | One service at a time for change sets, in the order of `services` | Mirrors `serverless-compose.yml` and stops dependents when a base service fails |
+| Manual services | Left out of every run, with a notice when they are involved | The pipeline should not fail on every run for a service the role cannot deploy |
 | Action versions | Third-party actions are pinned to a commit SHA | The repository is public |
 
 ## Known limits
 
-* `amplify-lambda` needs the API Gateway permissions listed under "Required setup". Without them its job fails before a change set is created, and because it is first in the order, the services after it are cancelled.
+* `amplify-lambda` is deployed by hand. See "Manual services". Pull requests that change it are not validated by this pipeline.
+* Only `amplify-lambda-admin` has been run through the pipeline on the dev account so far. The first run of each other service may show a missing permission. A failed run changes nothing in AWS.
 * The deployment-bucket plugin reads bucket settings on every run for three services. Whether the role's bucket permissions cover those reads is confirmed on the first run of each.
 * If a service needs a new export or SSM parameter from another service in the same push, its change set fails until the upstream change set is executed. Execute the upstream one, then rerun the workflow.
 * A manual run shares the `dev` concurrency group with pushes, so that two runs never plan the same stack at once. GitHub keeps one queued run per group, so a manual run can replace a queued push run. The next push still picks up those changes, because detection compares against the last successful run.

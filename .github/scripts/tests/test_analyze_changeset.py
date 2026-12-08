@@ -313,7 +313,12 @@ class CommitsSinceUpdate(unittest.TestCase):
     def test_parse(self):
         commits = ac.parse_commits(self.LOG)
         self.assertEqual([c["sha"] for c in commits], ["abc1234", "def5678"])
-        self.assertEqual(commits[0]["date"], "2026-11-28")
+        # shown in UTC, like the stack's last update time
+        self.assertEqual(commits[0]["date"], "2026-11-28 16:00 UTC")
+        self.assertEqual(commits[1]["date"], "2026-11-25 15:30 UTC")
+
+    def test_unparseable_time_falls_back_to_the_date(self):
+        self.assertEqual(ac.parse_commits("abc\t2026-11-28 garbage\tA\ts")[0]["date"], "2026-11-28")
 
     def test_section_lists_commits_and_escapes_markup(self):
         result = run(
@@ -321,7 +326,7 @@ class CommitsSinceUpdate(unittest.TestCase):
         )
         text = ac.render_summary(result)
         self.assertIn("Commits since this stack was last updated (2026-11-20 14:03 UTC)", text)
-        self.assertIn("`abc1234` 2026-11-28 Allen Karns: Merge pull request \\#430", text)
+        self.assertIn("`abc1234` 2026-11-28 16:00 UTC Allen Karns: Merge pull request \\#430", text)
         self.assertIn("Max \\| Moundas", text)
         self.assertIn("\\<b\\>thing", text)
         self.assertIn("\\@someone", text)

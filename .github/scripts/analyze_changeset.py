@@ -34,6 +34,7 @@ import argparse
 import json
 import os
 import sys
+from datetime import datetime, timezone
 from urllib.parse import quote
 
 DEFAULT_CONFIG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "deploy-config.json")
@@ -91,13 +92,24 @@ def console_url(stack_id: str | None, change_set_id: str | None) -> str | None:
     )
 
 
+def _utc(timestamp: str) -> str:
+    """Show a commit time in UTC, the same zone as the stack's last update time."""
+    try:
+        moment = datetime.fromisoformat(timestamp.strip())
+        if moment.tzinfo is None:
+            return timestamp[:10]
+        return moment.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    except ValueError:
+        return timestamp[:10]
+
+
 def parse_commits(text: str) -> list[dict]:
     """Parse `git log --format=%h%x09%cI%x09%an%x09%s` output."""
     commits = []
     for line in text.splitlines():
         parts = line.split("\t", 3)
         if len(parts) == 4 and parts[0]:
-            commits.append({"sha": parts[0], "date": parts[1][:10], "author": parts[2], "subject": parts[3]})
+            commits.append({"sha": parts[0], "date": _utc(parts[1]), "author": parts[2], "subject": parts[3]})
     return commits
 
 

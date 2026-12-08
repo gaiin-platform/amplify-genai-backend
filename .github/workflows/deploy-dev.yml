@@ -14,7 +14,7 @@
 # Runs from any other ref are tests: gha-test-<run>-<attempt>-<sha>. The two
 # kinds never delete each other.
 #
-# Service list, shared paths and the warning rules live in
+# Service list, manual services, shared paths and the warning rules live in
 # .github/scripts/deploy-config.json. See docs/deployment-pipeline.md.
 # =============================================================================
 name: Deploy Dev (create change sets)
@@ -84,7 +84,10 @@ jobs:
           INPUT_SERVICES: ${{ inputs.services }}
         run: |
           set -euo pipefail
-          detect() { python3 .github/scripts/detect_services.py --config "$DEPLOY_CONFIG" --repo-root . "$@"; }
+          detect() {
+            python3 .github/scripts/detect_services.py --config "$DEPLOY_CONFIG" --repo-root . \
+              --manual-out "$RUNNER_TEMP/manual.json" "$@"
+          }
           usable() { [ -n "$1" ] && git cat-file -e "${1}^{commit}" 2>/dev/null && git merge-base --is-ancestor "$1" HEAD; }
 
           base_note=""
@@ -127,6 +130,13 @@ jobs:
 
           echo "services=$json" >> "$GITHUB_OUTPUT"
 
+          # Services under manual_services in the config are never planned. Say so loudly
+          # when one of them changed, because other services depend on them.
+          manual="$(jq -r 'keys | join(", ")' "$RUNNER_TEMP/manual.json" 2>/dev/null || true)"
+          if [ -n "$manual" ] && [ "$EVENT" != "pull_request" ]; then
+            echo "::warning title=Not handled by this run: ${manual}::${manual} is deployed by hand and was left out of this run. If it changed, deploy it before executing any change set from this run."
+          fi
+
           is_test=false
           if [ "$EVENT" != "pull_request" ] && [ "$GITHUB_REF" != "refs/heads/${DEPLOY_BRANCH}" ]; then
             is_test=true
@@ -138,8 +148,18 @@ jobs:
             echo "### Services selected"
             echo "Compared against: ${base_note}"
             echo
+            if [ -n "$manual" ]; then
+              echo "> [!IMPORTANT]"
+              if [ "$EVENT" = "pull_request" ]; then
+                echo "> **\`${manual}\` changed and is deployed by hand.** This pipeline does not validate it. It needs a manual deploy after the merge."
+              else
+                echo "> **\`${manual}\` is deployed by hand and was left out of this run.** If it changed, deploy it first. Other services depend on it, so do that before executing any change set from this run."
+              fi
+              echo "> The reason is under \`manual_services\` in deploy-config.json."
+              echo
+            fi
             if [ "$json" = "[]" ]; then
-              echo "None. Nothing will be packaged or deployed."
+              echo "None. Nothing will be packaged or deployed by this run."
             else
               jq -r '.[] | "1. `\(.)`"' <<< "$json"
               if [ "$is_test" = true ]; then
@@ -260,6 +280,8 @@ jobs:
           role-session-name: GitHubActions-deploy-dev-${{ github.run_id }}
 
       # ---- service-specific prep ----
+      # amplify-lambda is under manual_services today, so this step does not run yet
+      # and has not been tried in CI. It is kept for when the service joins the pipeline.
       - name: Prep amplify-lambda (markitdown layer)
         if: matrix.service == 'amplify-lambda'
         working-directory: amplify-lambda/markitdown
@@ -297,16 +319,14 @@ jobs:
 
           # --param="changeset=NAME" makes the plugin create a change set and stop,
           #     whatever CHANGE_SET_BOOLEAN says in the var file.
-          # --param="pruneAutomatic=false" and --param="domainAutoCreate=false" switch off
-          #     plugin actions that change AWS outside the change set: pruning old layer
-          #     versions, creating the custom domain and writing Route 53 records.
+          # --param="pruneAutomatic=false" switches off the prune plugin, which would delete
+          #     old layer versions outside the change set. Manual deploys still prune.
           # --force skips the "artifacts unchanged" shortcut. Without it the plugin can
           #     ask for a change set from a template that was never uploaded.
           # --conceal keeps API key values out of the log.
           npx --no-install sls deploy --stage "$STAGE" --force --conceal \
             --param="changeset=${CS}" \
-            --param="pruneAutomatic=false" \
-            --param="domainAutoCreate=false"
+            --param="pruneAutomatic=false"
 
           # The state file is written by the run that created the change set, so the
           # stack name always matches it. It also holds resolved secrets: read the two

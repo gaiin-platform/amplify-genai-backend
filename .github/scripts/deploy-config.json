@@ -19,6 +19,9 @@
   "excluded_folders": {
     "amplify-lambda-python-base": "Template (service: example-service). Never deployed."
   },
+  "manual_services": {
+    "amplify-lambda": "Its domain manager plugin reads and updates API Gateway during deploy, and the pipeline role has no API Gateway access. Deploy it by hand until that access is granted, then remove this entry."
+  },
   "shared_paths": [
     "lambda_layers/",
     "npm-shims/",

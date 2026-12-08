@@ -12,6 +12,8 @@ Rules (all data lives in deploy-config.json):
   * A change to a shared path selects every service.
   * Docs (*.md, docs/ at the root or directly inside a service) select nothing.
   * The result is always in dependency order, the order of "services" in the config.
+  * Services under "manual_services" are never planned. When one of them changed,
+    it is reported separately so the run can tell people to deploy it by hand.
 
 Prints a JSON list on stdout. Explanations go to stderr.
 """
@@ -32,6 +34,11 @@ def load_config(path: str = DEFAULT_CONFIG) -> dict:
     services = config["services"]
     if len(services) != len(set(services)):
         raise ValueError("deploy-config.json lists a service more than once")
+    stray = [name for name in config.get("manual_services", {}) if name not in services]
+    if stray:
+        raise ValueError(
+            "deploy-config.json: manual_services must also be listed under services: " + ", ".join(stray)
+        )
     return config
 
 
@@ -97,7 +104,21 @@ def select_from_input(text: str, config: dict) -> list[str]:
         raise ValueError(
             "unknown service(s): " + ", ".join(unknown) + ". Known services: " + ", ".join(services)
         )
+    manual = [item for item in requested if item in config.get("manual_services", {})]
+    if manual:
+        raise ValueError(
+            ", ".join(manual) + " is deployed manually and cannot be run by the pipeline. "
+            "See manual_services in deploy-config.json."
+        )
     return [service for service in services if service in requested]
+
+
+def split_manual(selected: list[str], config: dict) -> tuple[list[str], dict]:
+    """Split a selection into services the pipeline plans and manual ones with their reason."""
+    reasons = config.get("manual_services", {})
+    planned = [service for service in selected if service not in reasons]
+    manual = {service: reasons[service] for service in selected if service in reasons}
+    return planned, manual
 
 
 def find_unregistered(repo_root: str, config: dict) -> list[str]:
@@ -128,6 +149,7 @@ def main(argv: list[str] | None = None) -> int:
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--changed-files", help="file with changed paths, or - for stdin")
     source.add_argument("--services", help="'all' or a comma-separated list (manual runs)")
+    parser.add_argument("--manual-out", help="write selected manual services and reasons here as JSON")
     args = parser.parse_args(argv)
 
     config = load_config(args.config)
@@ -166,8 +188,14 @@ def main(argv: list[str] | None = None) -> int:
                 text = handle.read()
         selected, reason = select_from_changes(parse_changed_files(text), config)
 
+    planned, manual = split_manual(selected, config)
+    if args.manual_out:
+        with open(args.manual_out, "w", encoding="utf-8") as handle:
+            json.dump(manual, handle)
     print(f"detect: {reason}", file=sys.stderr)
-    print(json.dumps(selected, separators=(",", ":")))
+    if manual:
+        print(f"detect: deployed manually, not planned: {', '.join(manual)}", file=sys.stderr)
+    print(json.dumps(planned, separators=(",", ":")))
     return 0
 
 
