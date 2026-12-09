@@ -95,9 +95,15 @@ def load_module():
         "PIL": pil, "PIL.Image": pil.Image, "pycommon": pycommon, "pycommon.api": api,
         "pycommon.api.request_state": request_state, "pycommon.logger": logger_mod,
     }
+    # The module uses relative imports (from .error_detail import ...), so load it as a
+    # member of a stub package that points at the real codeinterpreter directory.
+    package = types.ModuleType("ci_pkg_under_test")
+    package.__path__ = [str(MODULE_PATH.parent)]
+    stubs["ci_pkg_under_test"] = package
     sys.modules.update(stubs)
-    spec = importlib.util.spec_from_file_location("ci_api_under_test", MODULE_PATH)
+    spec = importlib.util.spec_from_file_location("ci_pkg_under_test.code_interpreter_api", MODULE_PATH)
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
     return mod
 
