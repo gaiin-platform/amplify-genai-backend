@@ -2,12 +2,20 @@ import {sendStateEventToStream, sendErrorMessage} from "../common/streams.js";
 import {getLogger} from "../common/logging.js";
 import {logCriticalError} from "../common/criticalLogger.js";
 import { getBudgetTokens } from "../common/params.js";
-import { doesNotSupportImagesInstructions, additionalImageInstruction, getImageBase64Content } from "../datasource/datasources.js";
+import { doesNotSupportImagesInstructions, getImageBase64Content } from "../datasource/datasources.js";
+import { buildImageInstruction } from "../datasource/imageInstructions.js";
 import { BedrockRuntimeClient, ConverseStreamCommand } from "@aws-sdk/client-bedrock-runtime";
 import { NodeHttpHandler } from "@smithy/node-http-handler";
 import {trace} from "../common/trace.js";
 import {extractKey} from "../datasource/datasources.js";
-import { detectContextOverflow, shouldCriticalLogOverflow } from "../llm/contextOverflow.js";
+import { extractBedrockResponseDiagnostics, captureRawResponseMiddleware, captureRawResponseMiddlewareOptions } from "./responseDiagnostics.js";
+import { detectContextOverflow, parseGuardrailSizeError, shouldCriticalLogOverflow } from "../llm/contextOverflow.js";
+import { combineMessages } from "./combineMessages.js";
+import { addCachePoints, isCachePointRejection } from "./promptCache.js";
+import { clampToolSchemaLimits } from "./toolSchema.js";
+
+// Re-exported for callers/tests that import it from here.
+export { combineMessages };
 
 
 const logger = getLogger("bedrock");
@@ -31,6 +39,8 @@ const getBedrockClient = () => {
                 connectionTimeout: 5000,
             }),
         });
+        // Keep the raw HTTP status/headers on errors (the SDK otherwise drops them for stream exceptions).
+        cachedBedrockClient.middlewareStack.add(captureRawResponseMiddleware, captureRawResponseMiddlewareOptions);
     }
     return cachedBedrockClient;
 };
@@ -92,7 +102,7 @@ export const chatBedrock = async (chatBody, writable, abortSignal = chatBody.abo
         // https://docs.claude.com/en/docs/build-with-claude/extended-thinking#important-considerations-when-using-extended-thinking
         const temperature = isReasoningEnabled ? 1.0 : options.temperature;
 
-        const isOpenAIGpt56 = /^((us|global)\.)?openai\.gpt-5\.6-/i.test(currentModel.id);
+        const isOpenAIGpt56 = /^((us|global)\.)?openai\.gpt-(5\.6|6(\.\d+)?)-/i.test(currentModel.id);
         const inferenceConfigs = {
             // GPT-5.6 rejects temperature entirely; other Bedrock models retain it.
             ...(isOpenAIGpt56 ? {} : { "temperature": temperature }),
@@ -121,15 +131,15 @@ export const chatBedrock = async (chatBody, writable, abortSignal = chatBody.abo
         }
 
         if (isReasoningEnabled) {
-            if (/^((us|global)\.)?openai\.gpt-5\.6-/i.test(currentModel.id)) {
+            if (/^((us|global)\.)?openai\.gpt-(5\.6|6(\.\d+)?)-/i.test(currentModel.id)) {
                 // OpenAI GPT-5.6 on Bedrock expects a string effort value.
                 const effort = options.reasoningLevel ?? "low";
                 input.additionalModelRequestFields = {
                     "reasoning": { "effort": effort }
                 };
                 logger.info(`GPT-5.6 reasoning enabled (effort=${effort}) with maxTokens=${maxTokens}`);
-            } else if (/claude.*opus-4-[6-9]|claude.*opus-4-[1-9][0-9]|claude.*opus-[5-9]|claude.*opus-[1-9][0-9](?!\d)|claude.*sonnet-[5-9]|claude.*sonnet-[1-9][0-9](?!\d)/i.test(currentModel.id)) {
-                // Opus 4.6+, Opus 5+, Sonnet 5+ — effort-based adaptive reasoning.
+            } else if (/claude.*opus-4-[6-9]|claude.*opus-4-[1-9][0-9]|claude.*opus-[5-9]|claude.*opus-[1-9][0-9](?!\d)|claude.*sonnet-[5-9]|claude.*sonnet-[1-9][0-9](?!\d)|claude.*haiku-[5-9]|claude.*haiku-[1-9][0-9](?!\d)/i.test(currentModel.id)) {
+                // Opus 4.6+, Opus 5+, Sonnet 5+, Haiku 5+ — effort-based adaptive reasoning.
                 // These models use thinking.type.adaptive + output_config.effort instead of
                 // the older thinking.type.enabled + budget_tokens API.
                 // This mirrors how azure/openai.js and litellmClient.js map
@@ -159,7 +169,7 @@ export const chatBedrock = async (chatBody, writable, abortSignal = chatBody.abo
             // effort value must be a string, including when reasoning is disabled.
             // Other reasoning-capable Bedrock models retain the legacy shape.
             logger.info(`Extended thinking disabled by user (disableReasoning=true)`);
-            if (/^((us|global)\.)?openai\.gpt-5\.6-/i.test(currentModel.id)) {
+            if (/^((us|global)\.)?openai\.gpt-(5\.6|6(\.\d+)?)-/i.test(currentModel.id)) {
                 input.additionalModelRequestFields = {
                     "reasoning": { "effort": "none" }
                 };
@@ -225,7 +235,9 @@ export const chatBedrock = async (chatBody, writable, abortSignal = chatBody.abo
                             name: fn.name,
                             description: fn.description,
                             inputSchema: {
-                                json: fn.parameters || { type: "object", properties: {} }
+                                // Oversized maxLength (common in MCP file-upload tools) makes Bedrock
+                                // reject the whole request, so clamp it. See toolSchema.js.
+                                json: clampToolSchemaLimits(fn.parameters || { type: "object", properties: {} })
                             }
                         }
                     };
@@ -269,6 +281,14 @@ export const chatBedrock = async (chatBody, writable, abortSignal = chatBody.abo
             }
         }
 
+        // Prompt caching (Claude only). Keep the plain input so a rejected cache point can be retried without it.
+        const uncachedInput = input;
+        const cached = addCachePoints(input, { isInternalCall: options._isInternalCall === true });
+        input = cached.input;
+        if (cached.points.length > 0) {
+            logger.info(`[CACHE-POINTS] model=${currentModel.id} points=${cached.points.join(',')}`);
+        }
+
         trace(options.requestId, ["Bedrock"], {modelId : currentModel.id, data: input})
 
         // Set up event listeners before streaming for better error handling
@@ -285,10 +305,21 @@ export const chatBedrock = async (chatBody, writable, abortSignal = chatBody.abo
             }
         });
 
-        const response = await client.send(
-            new ConverseStreamCommand(input),
-            abortSignal ? { abortSignal } : undefined
-        );
+        let response;
+        try {
+            response = await client.send(
+                new ConverseStreamCommand(input),
+                abortSignal ? { abortSignal } : undefined
+            );
+        } catch (sendError) {
+            if (input === uncachedInput || !isCachePointRejection(sendError)) throw sendError;
+            logger.warn(`Bedrock rejected a cache point for ${currentModel.id}; retrying without prompt caching: ${sendError.message}`);
+            input = uncachedInput;
+            response = await client.send(
+                new ConverseStreamCommand(input),
+                abortSignal ? { abortSignal } : undefined
+            );
+        }
 
         // Process stream events (SDK v3.1000+ returns parsed event objects directly)
         for await (const event of response.stream) {
@@ -315,19 +346,15 @@ export const chatBedrock = async (chatBody, writable, abortSignal = chatBody.abo
         const shouldLog = !overflowInfo.isOverflow || shouldCriticalLogOverflow(requestId);
 
         if (shouldLog) {
-            // Capture raw response body for HTML error pages (502 Bad Gateway, etc.)
-            let rawResponsePreview = 'N/A';
-            if (error.$response?.body) {
-                try {
-                    // Try to read the body as text if it's an HTML error page
-                    const bodyText = typeof error.$response.body === 'string'
-                        ? error.$response.body
-                        : JSON.stringify(error.$response.body);
-                    rawResponsePreview = bodyText.substring(0, 500); // First 500 chars
-                } catch (e) {
-                    rawResponsePreview = 'Unable to read response body';
-                }
+            // Capture whatever the SDK kept of the raw HTTP response. For deserialization errors
+            // ("Deserialization error: to see the raw response, inspect the hidden field
+            // {error}.$response") the SDK hides it on a non-enumerable property, so it never shows
+            // up in logs unless we copy it out explicitly.
+            const responseDiagnostics = extractBedrockResponseDiagnostics(error);
+            if (responseDiagnostics.hasResponse) {
+                logger.error(`Bedrock raw response diagnostics for model ${currentModel?.id}: ${JSON.stringify(responseDiagnostics)}`);
             }
+            const rawResponsePreview = responseDiagnostics.bodyPreview;
 
             // CRITICAL: Bedrock API failure - user cannot get LLM response (capture AWS-specific error details)
             const sanitizedInput = input ? { ...input } : { modelId: currentModel?.id || 'unknown' };
@@ -345,6 +372,10 @@ export const chatBedrock = async (chatBody, writable, abortSignal = chatBody.abo
                     requestId: requestId,
                     modelId: currentModel?.id || 'unknown',
                     httpStatusCode: error.$metadata?.httpStatusCode || 'N/A',
+                    responseStatusCode: responseDiagnostics.statusCode,
+                    responseHeaders: responseDiagnostics.headers,
+                    errorFault: error.$fault || 'N/A',
+                    errorRetryable: error.$retryable ?? 'N/A',
                     awsReason: error.$response?.reason || 'N/A',
                     awsMessage: error.$response?.message || 'N/A',
                     rawResponsePreview: rawResponsePreview,
@@ -374,7 +405,12 @@ export const chatBedrock = async (chatBody, writable, abortSignal = chatBody.abo
         }
 
         // Only send error message if NOT recoverable overflow
-        if (!overflowInfo.isOverflow)  sendErrorMessage(writable, error.$metadata?.httpStatusCode, error.$response?.reason);
+        if (!overflowInfo.isOverflow) {
+            // A guardrail size limit arrives as a throttling error; say what it really is instead of "too many requests"
+            const guardrailSize = parseGuardrailSizeError(error.message || error.$response?.message);
+            if (guardrailSize) logger.warn(`Bedrock guardrail input limit: ${guardrailSize.size} of ${guardrailSize.limit} text units allowed`);
+            sendErrorMessage(writable, error.$metadata?.httpStatusCode, guardrailSize ? 'guardrail_input_too_large' : error.$response?.reason);
+        }
 
         throw error;
     }
@@ -428,61 +464,6 @@ function sanitizeOutputConfig(outputConfig) {
         return outputConfig;
     }
 }
-
-function combineMessages(oldMessages, failSafeUserMessage) {
-    if (!oldMessages || oldMessages.length === 0) return oldMessages;
-
-    const delimiter = "\n_________________________\n";
-    const messages = [];
-    let currentMessage = null;
-
-    // Single pass optimization
-    for (let j = 0; j < oldMessages.length; j++) {
-        const msg = oldMessages[j];
-        const role = msg.role;
-
-        // Don't combine tool messages or assistant messages with tool_calls - preserve full structure
-        if (role === 'tool' || (role === 'assistant' && msg.tool_calls && msg.tool_calls.length > 0)) {
-            // Push any pending message first
-            if (currentMessage) {
-                messages.push(currentMessage);
-                currentMessage = null;
-            }
-            // Push tool-related message as-is (preserves tool_call_id and tool_calls)
-            messages.push({ ...msg });
-            continue;
-        }
-
-        let content = msg.content || "NA Intentionally left empty, disregard and continue";
-
-        // Add delimiter to last user message
-        if (j === oldMessages.length - 1 && role === 'user') {
-            content = `${delimiter}${content}`;
-        }
-
-        content = typeof content === 'string' ? content.trimEnd() : content; // remove white space
-
-        if (!currentMessage || currentMessage.role !== role) {
-            // New role, push previous and start new
-            if (currentMessage) messages.push(currentMessage);
-            currentMessage = { role, content };
-        } else {
-            // Same role, combine content
-            currentMessage.content += delimiter + content;
-        }
-    }
-
-    // Push last message
-    if (currentMessage) messages.push(currentMessage);
-
-    // Ensure first message is user
-    if (messages.length === 0 || messages[0].role !== 'user') {
-        messages.unshift({ role: 'user', content: failSafeUserMessage });
-    }
-
-    return messages;
-}
-
 
 async function sanitizeMessages(messages, imageSources, model, responseStream) {
     if (!messages) return messages;
@@ -593,11 +574,12 @@ async function includeImageSources(dataSources, messages, responseStream) {
     });
 
     // Process all images in parallel for faster execution
-    const imagePromises = dataSources.map(async (ds) => {
+    const imagePromises = dataSources.map(async (ds, idx) => {
         try {
             const encoded_image = await getImageBase64Content(ds);
             if (encoded_image) {
                 return {
+                    filename: imageFilenames[idx],
                     ds: {...ds, contentKey: extractKey(ds.id)},
                     imageData: {
                         "image": {
@@ -612,7 +594,7 @@ async function includeImageSources(dataSources, messages, responseStream) {
         } catch (err) {
             logger.info("Failed to get base64 encoded image: ", ds);
         }
-        return null;
+        return { filename: imageFilenames[idx], unavailable: true };
     });
 
     const results = await Promise.all(imagePromises);
@@ -620,9 +602,15 @@ async function includeImageSources(dataSources, messages, responseStream) {
     let imageMessageContent = [[]];
     let listIdx = 0;
 
+    const loadedImageFilenames = [];
+    const unavailableImageFilenames = [];
+
     // Process results
     for (const result of results) {
-        if (result) {
+        if (result.unavailable) {
+            unavailableImageFilenames.push(result.filename);
+        } else {
+            loadedImageFilenames.push(result.filename);
             retrievedImages.push(result.ds);
             // only 20 per content allowed
             if (imageMessageContent[listIdx].length > 19) {
@@ -643,7 +631,7 @@ async function includeImageSources(dataSources, messages, responseStream) {
     let content = messages[msgLen]['content'];
 
 
-    content.push({ "text": additionalImageInstruction(imageFilenames)});
+    content.push({ "text": buildImageInstruction(loadedImageFilenames, unavailableImageFilenames)});
     content = [...content, ...imageMessageContent[0]];
     messages[msgLen]['content'] = content;
     if (listIdx > 0) {

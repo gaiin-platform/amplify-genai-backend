@@ -562,6 +562,27 @@ update_admin_config_schema = {
                         "additionalProperties": False
                     },
                     {
+                        # Configuration for 'documentRetention': automatic deletion of chat attachments nobody has used for `days`
+                        "type": "object",
+                        "properties": {
+                            "type": {
+                                "type": "string",
+                                "const": "documentRetention"
+                            },
+                            "data": {
+                                "type": "object",
+                                "properties": {
+                                    "isActive": {"type": "boolean"},
+                                    "days": {"type": "integer", "minimum": 1, "maximum": 3650},
+                                },
+                                "required": ["isActive", "days"],
+                                "additionalProperties": False
+                            }
+                        },
+                        "required": ["type", "data"],
+                        "additionalProperties": False
+                    },
+                    {
                         # Configuration for 'defaultSmartMessages'
                         "type": "object",
                         "properties": {
@@ -675,6 +696,9 @@ update_admin_config_schema = {
                                     },
                                     "allowClassicUiSwitch": {"type": "boolean"},
                                     "routingEnabled": {"type": "boolean"},
+                                    # Model id from the model catalog used for ordinary-chat routing;
+                                    # empty/absent means the built-in default classifier model.
+                                    "routingModelId": {"type": "string", "maxLength": 200},
                                     "announcement": {
                                         "type": "object",
                                         "properties": {

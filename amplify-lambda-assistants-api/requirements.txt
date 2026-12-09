@@ -5,11 +5,11 @@ git+https://github.com/gaiin-platform/pycommon.git@v0.1.2
 #
 #    pip-compile
 #
-aiohttp==3.14.3
+aiohttp==3.14.4
     # via -r requirements.in (for async HTTP requests)
 cachetools==5.5.2
     # via google-auth
-certifi==2025.6.15
+certifi==2026.10.23
     # via requests
 cffi==2.1.1
     # via cryptography
@@ -46,7 +46,7 @@ jose==1.0.0
     # via -r requirements.in
 msal==1.39.0
     # via -r requirements.in
-oauthlib==3.3.1
+oauthlib==4.0.1
     # via requests-oauthlib
 proto-plus==1.26.1
     # via google-api-core
@@ -60,7 +60,7 @@ pyasn1-modules==0.4.2
     # via google-auth
 pycparser==2.22
     # via cffi
-pyjwt[crypto]==2.13.0
+pyjwt[crypto]==2.15.1
     # via
     #   msal
     #   pyjwt
