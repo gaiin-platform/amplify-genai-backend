@@ -412,11 +412,12 @@ def reprocess_document_for_rag(event, context, current_user, name, data):
         return {"success": False, "message": f"Error reprocessing document: {str(e)}"}
 
 
-def file_used_by_assistants(owner, upload_key):
+def file_used_by_assistants(owner, upload_key, on_error=False):
     """True when one of this user's (or this group's) assistants has the file as a data source.
 
     Only the newest version of each assistant counts (the one chat uses). Assistants of other people are not searched. If the
-    check cannot be made the answer is False, which leaves the document as its upload set it up."""
+    check cannot be made the answer is ``on_error``: False leaves a document as its upload set it up (reprocess), True keeps it
+    from being deleted (delete)."""
     try:
         identifiers = [upload_key]
         pointer = dynamodb.Table(os.environ["HASH_FILES_DYNAMO_TABLE"]).get_item(Key={"id": upload_key}).get("Item") or {}
@@ -453,7 +454,7 @@ def file_used_by_assistants(owner, upload_key):
         return bool(names)
     except Exception as error:
         logger.warning("Could not check whether assistants use %s: %s", upload_key, error)
-        return False
+        return on_error
 
 
 def find_upload_for_content(content_key, owner):
@@ -1994,6 +1995,7 @@ def query_user_files_by_created_at2(
 @required_env_vars({
     "FILES_DYNAMO_TABLE": [DynamoDBOperation.GET_ITEM, DynamoDBOperation.DELETE_ITEM],
     "HASH_FILES_DYNAMO_TABLE": [DynamoDBOperation.GET_ITEM, DynamoDBOperation.QUERY, DynamoDBOperation.DELETE_ITEM],
+    "ASSISTANTS_DYNAMODB_TABLE": [DynamoDBOperation.QUERY],
     "OBJECT_ACCESS_DYNAMODB_TABLE": [DynamoDBOperation.QUERY, DynamoDBOperation.DELETE_ITEM],
     "EMBEDDING_PROGRESS_TABLE": [DynamoDBOperation.DELETE_ITEM],
     "S3_RAG_INPUT_BUCKET_NAME": [S3Operation.DELETE_OBJECT],
@@ -2071,6 +2073,19 @@ def delete_file(event, context, current_user, name, data):
             global_key = hash_response["Item"].get("textLocationKey")
             file_contents_hash = hash_response["Item"].get("hash")
             logger.debug("Global Key: %s", global_key)
+
+            # An assistant saves the id of the document it searches, not a copy. Deleting the file from the user's file
+            # list must therefore leave the text and embeddings in place while an assistant still lists the file.
+            # Only the owner's (or their group's) assistants can be looked up cheaply; if the lookup fails the content is
+            # kept, since deleting it cannot be undone.
+            if any(file_used_by_assistants(owner, key, on_error=True) for owner in dict.fromkeys([key.split("/")[0], current_user])):
+                logger.info("An assistant still uses %s: removing it from the file list only, content and embeddings kept", key)
+                delete_file_from_table(key)
+                return {
+                    "success": True,
+                    "message": "File removed from your files. An assistant still uses it, so its content was kept.",
+                    "keptForAssistant": True,
+                }
 
         # Get all access entries for this file
         oa_table = os.environ["OBJECT_ACCESS_DYNAMODB_TABLE"]

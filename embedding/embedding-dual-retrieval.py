@@ -2175,6 +2175,9 @@ def reset_embedding_status_to_starting(src_id):
     Reset the embedding status to 'starting' for a document to allow reprocessing.
     This is needed when manually re-queueing a failed embedding.
     Raises exceptions on failure to ensure the dual embeddings process stops.
+
+    Chunks that already completed keep their status: chunking reads this row and only writes the chunk files that are
+    not completed, so a retry embeds (and is billed for) the unfinished chunks only.
     """
     try:
         embedding_progress_table = os.environ["EMBEDDING_PROGRESS_TABLE"]
@@ -2192,11 +2195,15 @@ def reset_embedding_status_to_starting(src_id):
             existing_data = item.get("data", {})
             child_chunks = existing_data.get("childChunks", {})
             
-            # Rebuild child chunks with all statuses set to "starting"
+            # Unfinished chunks go back to "starting"; completed ones are kept so they are not embedded again
             updated_child_chunks = {}
+            kept = 0
             for chunk_id, chunk_data in child_chunks.items():
                 updated_chunk_data = chunk_data.copy() if isinstance(chunk_data, dict) else {}
-                updated_chunk_data["status"] = "starting"
+                if updated_chunk_data.get("status") == "completed":
+                    kept += 1
+                else:
+                    updated_chunk_data["status"] = "starting"
                 updated_child_chunks[chunk_id] = updated_chunk_data
             
             # Build update expression to reset parent status, terminated flag, and replace child chunks
@@ -2228,7 +2235,7 @@ def reset_embedding_status_to_starting(src_id):
                 ExpressionAttributeValues=expression_attribute_values
             )
             
-            logger.info(f"[RESET_STATUS] ✅ Successfully reset parent and {len(updated_child_chunks)} child chunks to 'starting' status for {src_id}")
+            logger.info(f"[RESET_STATUS] ✅ Reset parent and {len(updated_child_chunks) - kept} unfinished child chunks to 'starting' for {src_id}; {kept} completed chunks kept")
         else:
             logger.warning(f"[RESET_STATUS] No existing embedding progress found for {src_id} - will be created during processing")
             
