@@ -1,12 +1,13 @@
 import base64
 import json
-import os
-import uuid
-import boto3
 import requests
 from typing import Dict, List, Optional
 from integrations.oauth import get_ms_graph_session
 from integrations.o365.html_utils import html_to_plain_text
+from integrations.o365.attachment_staging import (
+    stage_attachment_in_s3,
+    staged_attachment_note,
+)
 
 from pycommon.logger import getLogger
 
@@ -243,14 +244,14 @@ def download_shared_mailbox_attachment(
     """
     Downloads a specific attachment from a message in a shared Exchange mailbox.
 
-    For files under 7MB, returns base64-encoded content directly in the response.
-    For larger files, fetches the bytes server-side (using the Lambda's own Graph
-    session), stages them in S3, and returns a short-lived presigned URL.
-    API Gateway has a 10MB response limit; base64 encoding adds ~33% overhead,
-    so 7MB is the safe threshold for inline delivery.
+    File attachments are never returned inline. The bytes are fetched server-side
+    (using the Lambda's own Graph session), staged in S3, and returned as a
+    short-lived presigned URL (1 hour). This keeps the response far below the
+    Lambda response limit (6MB) regardless of attachment size, and gives every
+    caller one delivery path. Fetch the URL WITHOUT an Authorization header.
 
     Handles three Graph API attachment types:
-    - fileAttachment: Returns base64 contentBytes or a download URL
+    - fileAttachment: Returns a presigned download URL (deliveryMethod "presigned_url")
     - itemAttachment: Returns guidance (embedded Outlook items require special handling)
     - referenceAttachment: Returns the sourceUrl to the cloud-stored file
 
@@ -284,10 +285,6 @@ def download_shared_mailbox_attachment(
         attachment_type = attachment_metadata.get("@odata.type")
         file_size = attachment_metadata.get("size", 0)
 
-        # API Gateway has a 10MB response limit; base64 adds ~33% overhead,
-        # so anything over 7MB is returned as a download URL instead.
-        SIZE_LIMIT_BYTES = 7 * 1024 * 1024  # 7MB
-
         if attachment_type == "#microsoft.graph.fileAttachment":
             result = {
                 "id": attachment_metadata.get("id"),
@@ -298,62 +295,39 @@ def download_shared_mailbox_attachment(
                 "lastModifiedDateTime": attachment_metadata.get("lastModifiedDateTime"),
             }
 
-            if file_size <= SIZE_LIMIT_BYTES:
-                # Small file — fetch raw bytes and return as base64
-                content_url = (
-                    f"{GRAPH_ENDPOINT}/users/{mailbox_email}/messages/{message_id}"
-                    f"/attachments/{attachment_id}/$value"
-                )
-                content_response = session.get(content_url, headers=_IMMUTABLE_ID_HEADER)
+            # Fetch the bytes server-side (the Lambda holds the Graph session; callers
+            # only have an Amplify API key) and always deliver them via S3.
+            content_url = (
+                f"{GRAPH_ENDPOINT}/users/{mailbox_email}/messages/{message_id}"
+                f"/attachments/{attachment_id}/$value"
+            )
+            content_response = session.get(content_url, headers=_IMMUTABLE_ID_HEADER)
 
-                if content_response.ok:
-                    result["contentBytes"] = base64.b64encode(content_response.content).decode("utf-8")
-                    result["deliveryMethod"] = "direct_content"
-                else:
-                    # Fallback: contentBytes is included in the metadata response for small attachments
-                    result["contentBytes"] = attachment_metadata.get("contentBytes")
-                    result["deliveryMethod"] = "metadata_content"
+            if content_response.ok:
+                content_bytes = content_response.content
             else:
-                # Large file — fetch bytes server-side (Lambda has the Graph session),
-                # stage in S3, and return a short-lived presigned URL.
-                # Returning a raw Graph URL would require the caller to hold a Graph
-                # OAuth token, which they do not — they only have an Amplify API key.
-                content_url = (
-                    f"{GRAPH_ENDPOINT}/users/{mailbox_email}/messages/{message_id}"
-                    f"/attachments/{attachment_id}/$value"
-                )
-                content_response = session.get(content_url, headers=_IMMUTABLE_ID_HEADER)
-                if not content_response.ok:
+                # Fallback: Graph embeds contentBytes in the metadata response for
+                # small attachments. If that is not available either, surface the error.
+                content_bytes = None
+                embedded = attachment_metadata.get("contentBytes")
+                if embedded is not None:
+                    try:
+                        content_bytes = base64.b64decode(embedded)
+                    except (ValueError, TypeError):
+                        content_bytes = None
+                if content_bytes is None:
                     _handle_graph_error(content_response)
 
-                bucket_name = os.environ["S3_CONSOLIDATION_BUCKET_NAME"]
-                safe_filename = attachment_metadata.get("name", "attachment")
-                s3_key = f"sharedMailboxAttachments/{current_user}/{uuid.uuid4().hex}/{safe_filename}"
-
-                s3_client = boto3.client("s3")
-                s3_client.put_object(
-                    Bucket=bucket_name,
-                    Key=s3_key,
-                    Body=content_response.content,
-                    ContentType=attachment_metadata.get("contentType", "application/octet-stream"),
-                )
-
-                # Presigned URLs embed auth in the query string — 1-hour TTL is
-                # enough for any downstream processing pipeline.
-                presigned_url = s3_client.generate_presigned_url(
-                    "get_object",
-                    Params={"Bucket": bucket_name, "Key": s3_key},
-                    ExpiresIn=3600,
-                )
-
-                result["downloadUrl"] = presigned_url
-                result["deliveryMethod"] = "presigned_url"
-                result["note"] = (
-                    f"File too large ({file_size:,} bytes) for direct API response. "
-                    f"Fetch downloadUrl directly — do NOT add an Authorization header. "
-                    f"S3 presigned URLs embed credentials in the query string; attaching "
-                    f"a second auth mechanism will cause S3 to reject the request."
-                )
+            actual_size = len(content_bytes)
+            result["size"] = actual_size
+            result["downloadUrl"] = stage_attachment_in_s3(
+                current_user,
+                attachment_metadata.get("name") or "attachment",
+                attachment_metadata.get("contentType"),
+                content_bytes,
+            )
+            result["deliveryMethod"] = "presigned_url"
+            result["note"] = staged_attachment_note(actual_size)
 
             return result
 

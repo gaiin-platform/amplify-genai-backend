@@ -1,2 +1,2 @@
-litellm==1.78.7
+litellm==1.100.4
 boto3>=1.26.0

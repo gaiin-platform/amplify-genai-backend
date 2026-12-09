@@ -1,3 +1,4 @@
+import base64
 import json
 import requests
 from typing import Dict, List, Optional, Union
@@ -5,6 +6,10 @@ from datetime import datetime
 from integrations.oauth import get_ms_graph_session
 from integrations.o365.html_utils import html_to_plain_text, markdown_to_html
 from integrations.o365.admin_config import get_default_timezone_windows
+from integrations.o365.attachment_staging import (
+    stage_attachment_in_s3,
+    staged_attachment_note,
+)
 
 integration_name = "microsoft_outlook"
 GRAPH_ENDPOINT = "https://graph.microsoft.com/v1.0"
@@ -337,8 +342,11 @@ def download_attachment(
     """
     Downloads an attachment from a specific message.
     
-    For files under 7MB, returns base64-encoded content directly.
-    For larger files, returns a temporary download URL to avoid API Gateway limits.
+    File attachments are never returned inline. The bytes are fetched server-side
+    (using the Lambda's own Graph session), staged in S3, and returned as a
+    short-lived presigned URL (1 hour). This keeps the response far below the
+    Lambda response limit (6MB) regardless of attachment size. Fetch the URL
+    WITHOUT an Authorization header.
 
     Args:
         current_user: User identifier
@@ -355,8 +363,8 @@ def download_attachment(
         OutlookError: For other failures
     
     Notes:
-        - API Gateway has 10MB response limit, base64 adds ~33% overhead
-        - Files >7MB return download URLs instead of content
+        - Lambda response limit is 6MB, so content is never returned inline
+        - Every fileAttachment is returned as a presigned S3 URL
         - Supports fileAttachment types only
         - itemAttachment and referenceAttachment return appropriate guidance
     """
@@ -376,10 +384,6 @@ def download_attachment(
         attachment_type = attachment_metadata.get("@odata.type")
         file_size = attachment_metadata.get("size", 0)
         
-        # API Gateway limit consideration: 10MB response limit
-        # Base64 adds ~33% overhead, so 7MB is safe limit
-        SIZE_LIMIT_BYTES = 7 * 1024 * 1024  # 7MB
-        
         if attachment_type == "#microsoft.graph.fileAttachment":
             result = {
                 "id": attachment_metadata.get("id"),
@@ -389,26 +393,38 @@ def download_attachment(
                 "isInline": attachment_metadata.get("isInline", False),
                 "lastModifiedDateTime": attachment_metadata.get("lastModifiedDateTime")
             }
-            
-            if file_size <= SIZE_LIMIT_BYTES:
-                # Small file - return base64 content directly
-                content_url = f"{GRAPH_ENDPOINT}/me/messages/{message_id}/attachments/{attachment_id}/$value"
-                content_response = session.get(content_url)
-                
-                if content_response.ok:
-                    import base64
-                    result["contentBytes"] = base64.b64encode(content_response.content).decode('utf-8')
-                    result["deliveryMethod"] = "direct_content"
-                else:
-                    # Fallback to contentBytes from metadata
-                    result["contentBytes"] = attachment_metadata.get("contentBytes")
-                    result["deliveryMethod"] = "metadata_content"
+            content_url = f"{GRAPH_ENDPOINT}/me/messages/{message_id}/attachments/{attachment_id}/$value"
+
+            # Fetch the bytes server-side (the Lambda holds the Graph session; callers
+            # only have an Amplify API key) and always deliver them via S3.
+            content_response = session.get(content_url)
+
+            if content_response.ok:
+                content = content_response.content
             else:
-                # Large file - return download URL to avoid API Gateway limits
-                result["downloadUrl"] = f"{GRAPH_ENDPOINT}/me/messages/{message_id}/attachments/{attachment_id}/$value"
-                result["deliveryMethod"] = "download_url"
-                result["note"] = f"File too large ({file_size:,} bytes) for direct API response. Use downloadUrl with authentication headers."
-                
+                # Fallback: Graph embeds contentBytes in the metadata response for
+                # small attachments. If that is not available either, surface the error.
+                content = None
+                embedded = attachment_metadata.get("contentBytes")
+                if embedded is not None:
+                    try:
+                        content = base64.b64decode(embedded)
+                    except (ValueError, TypeError):
+                        content = None
+                if content is None:
+                    handle_graph_error(content_response)
+
+            actual_size = len(content)
+            result["size"] = actual_size
+            result["downloadUrl"] = stage_attachment_in_s3(
+                current_user,
+                attachment_metadata.get("name") or "attachment",
+                attachment_metadata.get("contentType"),
+                content,
+            )
+            result["deliveryMethod"] = "presigned_url"
+            result["note"] = staged_attachment_note(actual_size)
+
             return result
             
         elif attachment_type == "#microsoft.graph.itemAttachment":

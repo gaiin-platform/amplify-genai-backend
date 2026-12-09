@@ -9,6 +9,7 @@ import boto3
 import json
 import uuid
 import concurrent.futures
+import copy
 from boto3.dynamodb.conditions import Key, Attr
 from botocore.exceptions import ClientError
 from decimal import Decimal
@@ -174,7 +175,7 @@ def extract_bedrock_kb_id(source):
 @required_env_vars({
     "ASSISTANTS_DYNAMODB_TABLE": [DynamoDBOperation.GET_ITEM, DynamoDBOperation.DELETE_ITEM],
     "ASSISTANT_LOOKUP_DYNAMODB_TABLE": [DynamoDBOperation.QUERY, DynamoDBOperation.DELETE_ITEM],
-    "OBJECT_ACCESS_DYNAMODB_TABLE": [DynamoDBOperation.GET_ITEM, DynamoDBOperation.DELETE_ITEM],
+    "OBJECT_ACCESS_DYNAMODB_TABLE": [DynamoDBOperation.GET_ITEM, DynamoDBOperation.DELETE_ITEM, DynamoDBOperation.QUERY],
 })
 @validated(op="delete")
 def delete_assistant(event, context, current_user, name, data):
@@ -215,6 +216,12 @@ def delete_assistant(event, context, current_user, name, data):
         existing_assistant = get_most_recent_assistant_version(
             assistants_table, assistant_public_id
         )
+
+        if not existing_assistant:
+            # Already gone. Treat the delete as done rather than "not authorized", so a caller holding a
+            # stale reference (e.g. a group clearing a leftover entry from its list) can finish the cleanup.
+            logger.info("Assistant %s not found; nothing to delete.", assistant_public_id)
+            return {"success": True, "message": "Assistant already deleted."}
 
         if not check_user_can_delete_assistant(existing_assistant, current_user):
             logger.warning("User %s is not authorized to delete assistant %s", current_user, assistant_public_id)
@@ -292,12 +299,22 @@ def delete_assistant(event, context, current_user, name, data):
             except Exception as wf_err:
                 logger.warning("Could not delete workflow template %s (non-fatal): %s", workflow_template_id, wf_err)
 
+        # People it was shared with through the Share button. "Specific people" have no record on
+        # the assistant itself, and their path was already released above.
+        recipients = []
+        if not is_group_sys_user(data):
+            try:
+                recipients = assistant_recipients(existing_assistant, include_path_users=False)
+            except Exception as e:
+                logger.error("Error reading who has assistant %s: %s", assistant_public_id, e)
+
         # Now delete the assistant itself
         delete_assistant_by_public_id(assistants_table, assistant_public_id)
-        # remove permissions
+        # remove permissions: the owner's, everyone it was shared with, and any the caller listed
         delete_assistant_permissions_by_public_id(
-            assistant_public_id, [current_user] + users_who_have_perms
+            assistant_public_id, list(dict.fromkeys([current_user] + recipients + users_who_have_perms))
         )
+        # Recipients' access to the files is left alone, so copies they made keep working
         delete_assistant_permissions_by_id(existing_assistant["id"], current_user)
         logger.info("Assistant %s and all associated paths deleted successfully.", assistant_public_id)
 
@@ -325,7 +342,7 @@ def delete_assistant(event, context, current_user, name, data):
                 "instructions": "<instructions>",
                 "disclaimerHash": "348529340098580234959824580-pueiorupo4",
                 "coreHash": "eiouqent84832n8989pdeer",
-                "user": "yourEmail@vanderbilt.edu",
+                "user": "yourEmail@example.com",
                 "uri": null,
                 "createdAt": "2024-07-15T19:07:57",
                 "dataSources": [
@@ -543,22 +560,6 @@ def list_user_assistants(user_id):
     return latest_assistants
 
 
-def get_latest_assistants(assistants):
-    latest_assistants = {}
-    for assistant in assistants:
-        # Set version to 1 if it doesn't exist
-        assistant.setdefault("version", 1)
-        assistant_id = assistant.get("assistantId", None)
-        # will exclude system ast since they dont have assistantId
-        if assistant_id and (
-            assistant_id not in latest_assistants
-            or latest_assistants[assistant_id]["version"] < assistant["version"]
-        ):
-            latest_assistants[assistant_id] = assistant
-
-    return list(latest_assistants.values())
-
-
 def get_assistant(assistant_id):
     """
     Retrieves the assistant with the given ID.
@@ -602,7 +603,7 @@ def get_assistant(assistant_id):
             "tags": ["test"],
             "instructions": "Respond to user queries about general knowledge topics.",
             "disclaimer": "This assistant's responses are for informational purposes only.",
-            "dataSources": [{"id": "e48759073324384kjsf", "name": "api_paths_summary.csv", "type": "text/csv", "raw": "", "data": "", "key": "yourEmail@vanderbilt.edu/date/w3ou009we3.json", "metadata": {"name": "api_paths_summary.csv", "totalItems": 20, "locationProperties": ["row_number"], "contentKey": "yourEmail@vanderbilt.edu/date/w3ou009we3.json.content.json", "createdAt": "2024-07-15T18:58:24.912235", "totalTokens": 3750, "tags": [], "props": {}}}],
+            "dataSources": [{"id": "e48759073324384kjsf", "name": "api_paths_summary.csv", "type": "text/csv", "raw": "", "data": "", "key": "yourEmail@example.com/date/w3ou009we3.json", "metadata": {"name": "api_paths_summary.csv", "totalItems": 20, "locationProperties": ["row_number"], "contentKey": "yourEmail@example.com/date/w3ou009we3.json.content.json", "createdAt": "2024-07-15T18:58:24.912235", "totalTokens": 3750, "tags": [], "props": {}}}],
         }
     }
 
@@ -702,7 +703,8 @@ def get_assistant(assistant_id):
 )
 @required_env_vars({
     "ASSISTANTS_DYNAMODB_TABLE": [DynamoDBOperation.GET_ITEM, DynamoDBOperation.PUT_ITEM, DynamoDBOperation.QUERY],
-    "OBJECT_ACCESS_DYNAMODB_TABLE": [DynamoDBOperation.PUT_ITEM, DynamoDBOperation.GET_ITEM],
+    "OBJECT_ACCESS_DYNAMODB_TABLE": [DynamoDBOperation.PUT_ITEM, DynamoDBOperation.GET_ITEM, DynamoDBOperation.QUERY],
+    "ASSISTANT_LOOKUP_DYNAMODB_TABLE": [DynamoDBOperation.QUERY],
     "ASSISTANTS_ALIASES_DYNAMODB_TABLE": [DynamoDBOperation.PUT_ITEM, DynamoDBOperation.QUERY, DynamoDBOperation.UPDATE_ITEM],
 })
 @validated(op="create", support_polling=True)
@@ -1087,6 +1089,112 @@ def share_assistant(event, context, current_user, name, data):
     )
 
 
+# ── File access for people who have an assistant ─────────────────────────────────
+#
+# Copying an assistant checks that the copier can read every attached file. The Share
+# button grants recipients read on the files (share_assistant_with), but two other ways of
+# getting an assistant did not: the "Specific people" allow list on its path, and files the
+# owner attaches after it was shared. The helpers below grant read in those cases too.
+# File access given this way is never taken back (deleting the assistant leaves it).
+
+def _is_grantable_file(source):
+    source_id = (source or {}).get("id") or ""
+    return bool(source_id) and not source_id.startswith(("bedrock-kb://", "tag://", "http://", "https://")) \
+        and source.get("type") not in ("website/url", "website/sitemap")
+
+
+def assistant_file_keys(assistant_entry):
+    """Object-access keys of an assistant's files (attached and drive-integration files)."""
+    from service.drive_datasources import extract_drive_datasources
+
+    data = (assistant_entry or {}).get("data") or {}
+    sources = list((assistant_entry or {}).get("dataSources") or [])
+    try:
+        sources += extract_drive_datasources(data.get("integrationDriveData") or {})
+    except Exception as e:
+        logger.warning("Could not read drive data sources for file access: %s", e)
+    sources = [source for source in sources if _is_grantable_file(source)]
+    if not sources:
+        return []
+    keys = get_data_source_keys(copy.deepcopy(sources))
+    if not isinstance(keys, list):
+        logger.warning("Could not resolve file keys for assistant %s: %s", (assistant_entry or {}).get("assistantId"), keys)
+        return []
+    return list(dict.fromkeys(key for key in keys if key))
+
+
+def assistant_recipients(assistant_entry, include_path_users=True):
+    """
+    People the assistant is shared with: Share-button recipients and, unless
+    include_path_users is False, its "Specific people" list.
+    """
+    dynamodb = boto3.resource("dynamodb")
+    public_id = assistant_entry["assistantId"]
+    owner = assistant_entry.get("user")
+    users = set()
+
+    # Share button: a direct user record on the assistant's public id
+    object_access_table = dynamodb.Table(os.environ["OBJECT_ACCESS_DYNAMODB_TABLE"])
+    query = {"KeyConditionExpression": Key("object_id").eq(public_id)}
+    while True:
+        page = object_access_table.query(**query)
+        for record in page.get("Items", []):
+            if record.get("principal_type") == "user" and record.get("principal_id"):
+                users.add(record["principal_id"])
+        if "LastEvaluatedKey" not in page:
+            break
+        query["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+
+    # "Specific people": the allow list on the assistant's restricted path
+    if include_path_users:
+        lookup_table = dynamodb.Table(os.environ["ASSISTANT_LOOKUP_DYNAMODB_TABLE"])
+        for item in lookup_table.query(
+            IndexName="AssistantIdIndex", KeyConditionExpression=Key("assistantId").eq(public_id)
+        ).get("Items", []):
+            if not item.get("public", False):
+                users.update(user for user in (item.get("accessTo") or {}).get("users", []) if user)
+
+    users.discard(owner)
+    return sorted(users)
+
+
+def grant_file_read_access(grantor, users, keys):
+    """
+    Give each user read on each file key. Only files the grantor can share are granted
+    (owner or write, the same rule object-access applies), so nobody can pass on a file
+    they were only given read on. An existing record is never changed, so someone who
+    already has write or owner on a file keeps it.
+    """
+    users = [user for user in dict.fromkeys(users or []) if user and user != grantor]
+    if not users or not keys:
+        return
+    object_access_table = boto3.resource("dynamodb").Table(os.environ["OBJECT_ACCESS_DYNAMODB_TABLE"])
+    for key in keys:
+        grantor_record = object_access_table.get_item(Key={"object_id": key, "principal_id": grantor}).get("Item")
+        if not grantor_record or grantor_record.get("permission_level") not in ("owner", "write"):
+            logger.warning("%s cannot share file %s; not granting it", grantor, key)
+            continue
+        for user in users:
+            try:
+                object_access_table.put_item(
+                    Item={
+                        "object_id": key,
+                        "principal_id": user,
+                        "principal_type": "user",
+                        "object_type": "datasource",
+                        "permission_level": "read",
+                        "policy": "",
+                    },
+                    ConditionExpression="attribute_not_exists(principal_id)",
+                )
+            except ClientError as e:
+                if e.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                    logger.error("Error granting %s read on file %s: %s", user, key, e)
+            except Exception as e:
+                logger.error("Error granting %s read on file %s: %s", user, key, e)
+    logger.info("Granted read on %s file(s) to %s user(s)", len(keys), len(users))
+
+
 def share_assistant_with(
     access_token,
     current_user,
@@ -1192,9 +1300,17 @@ def assistant_share_save(access_token, current_user, shared_with, note, assistan
         )
 
         ast_id = assistant["id"]
-        ast = assistant
-        ast["tools"] = []
+        # Work on a copy: `assistant` is the caller's live entry, reused for every recipient,
+        # and the access flags below must not leak back into it.
+        ast = copy.deepcopy(assistant)
         ast["fileKeys"] = []
+        # The owner's files are private, so the file list is cleared. Integration tools are
+        # deliberately NOT stripped: data.operations stays on the shared copy. Operations run
+        # with the *calling* user's own connection (never the owner's), so a recipient who has
+        # connected the integration gets a working assistant, and one who hasn't is told to
+        # connect. `tools` is the editor's mirror of those same operations; the shared copy is
+        # not editable, so it is cleared exactly as before.
+        ast["tools"] = []
         # match frontend prompt data
         ast_prompt = {
             "id": ast_id,
@@ -1205,7 +1321,7 @@ def assistant_share_save(access_token, current_user, shared_with, note, assistan
             "folderId": "assistants",
             "data": {
                 "assistant": {"id": ast_id, "definition": ast},
-                **(assistant.get("data", {})),
+                **(ast.get("data", {})),
                 "noCopy": True,
                 "noEdit": True,
                 "noDelete": True,
@@ -1301,6 +1417,37 @@ def get_most_recent_assistant_version(assistants_table, assistant_public_id):
     return items[0] if items else None
 
 
+# DynamoDB caps an item at 400KB. `tools` repeats the op definitions that `data.operations`
+# already carries, so a heavy integration selection would otherwise double that part of the
+# item. `data.operations` is what chat reads; `tools` is the editor's copy, so past this
+# size we skip it rather than risk failing the whole save.
+MAX_PERSISTED_TOOLS_BYTES = 100_000
+
+
+def persistable_tools(tools):
+    """The `tools` list to store on an assistant item.
+
+    Assistants used to be saved without it: `tools` was hashed (so it still drove versioning)
+    and then dropped, which left every client that reloads from `definition.tools` with an
+    empty selection. Anything other than a list, or a list too large to duplicate safely,
+    stores as [].
+    """
+    if not isinstance(tools, list) or not tools:
+        return []
+    try:
+        size = len(json.dumps(tools, default=str).encode("utf-8"))
+    except (TypeError, ValueError):
+        return []
+    if size > MAX_PERSISTED_TOOLS_BYTES:
+        logger.warning(
+            "Not persisting assistant tools (%d bytes > %d); data.operations remains the source of truth",
+            size,
+            MAX_PERSISTED_TOOLS_BYTES,
+        )
+        return []
+    return tools
+
+
 def save_assistant(
     assistants_table,
     assistant_name,
@@ -1389,6 +1536,7 @@ def save_assistant(
         "createdAt": timestamp,
         "updatedAt": timestamp,
         "dataSources": data_sources,
+        "tools": persistable_tools(tools),
         "version": version,
     }
 
@@ -1659,6 +1807,17 @@ def create_or_update_assistant(
 
             # Update the latest alias to point to the new version
             update_assistant_latest_alias(assistant_public_id, new_item["id"], new_version)
+
+            # Files attached in this edit: give them to the people the assistant is already
+            # shared with, so they can still copy it. Group assistants rely on group membership.
+            if not is_group_user:
+                try:
+                    previous_keys = set(assistant_file_keys(existing_assistant))
+                    added_keys = [key for key in assistant_file_keys(new_item) if key not in previous_keys]
+                    if added_keys:
+                        grant_file_read_access(user_that_owns_the_assistant, assistant_recipients(new_item), added_keys)
+                except Exception as e:
+                    logger.error("Error granting recipients access to new files of %s: %s", assistant_public_id, e)
 
             # print(f"Indexing assistant {new_item['id']} for RAG")
 

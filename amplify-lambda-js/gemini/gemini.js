@@ -5,12 +5,14 @@ import axios from 'axios';
 import { getLogger } from "../common/logging.js";
 import { logCriticalError } from "../common/criticalLogger.js";
 import { trace } from "../common/trace.js";
-import { doesNotSupportImagesInstructions, additionalImageInstruction, getImageBase64Content, getVideoBase64Content, isVideo, extractKey } from "../datasource/datasources.js";
+import { doesNotSupportImagesInstructions, getImageBase64Content, getVideoBase64Content, isVideo, extractKey } from "../datasource/datasources.js";
+import { buildImageInstruction } from "../datasource/imageInstructions.js";
 import { sendErrorMessage, sendStateEventToStream, sendStatusEventToStream } from "../common/streams.js";
 import { getSecretApiKey } from "../common/secrets.js";
 import { newStatus, getThinkingMessage } from "../common/status.js";
 import { getBudgetTokens } from "../common/params.js";
 import { detectContextOverflow, shouldCriticalLogOverflow } from "../llm/contextOverflow.js";
+import { addModelSystemPrompt } from "../common/systemPrompts.js";
 
 const logger = getLogger("gemini");
 
@@ -25,11 +27,12 @@ const constructGeminiUrl = () => {
     return `https://generativelanguage.googleapis.com/v1beta/openai/chat/completions`;
 }
 
-export const chat = async (chatBody, writable) => {
+export const chat = async (chatBody, writable, abortSignal = chatBody.abortSignal) => {
     try {
         let body = { ...chatBody };
         const options = { ...body.options };
         delete body.options;
+        delete body.abortSignal;
         const model = options.model;
         const modelId = (model && model.id) || "gemini-1.5-pro";
         const maxTokens = body.max_tokens || 2000;
@@ -55,8 +58,12 @@ export const chat = async (chatBody, writable) => {
 
         // Removed debug logging for performance
 
+        const providerMessages = options.isOrdinaryChatRequest === true
+            ? body.messages
+            : addModelSystemPrompt(body.messages, model.systemPrompt);
         let data = {
             ...body,
+            messages: providerMessages,
             "model": modelId,
             "stream": true,
             "stream_options": { "include_usage": true }
@@ -79,16 +86,22 @@ export const chat = async (chatBody, writable) => {
             data.max_tokens = model.outputTokenLimit
         }
 
-        // append additional system prompt
-        if (model.systemPrompt) {
-            data.messages[0].content += `\n${model.systemPrompt}`
-        }
-
         if (!model.supportsSystemPrompts) {
-            data.messages = data.messages.map(m => {
-                return (m.role === 'system') ? { ...m, role: 'user' } : m
+            const systemText = data.messages.filter(m => m.role === 'system').map(m => typeof m.content === 'string' ? m.content : '').filter(Boolean).join('\n\n');
+            const conversationMessages = data.messages.filter(m => m.role !== 'system');
+            const firstUserIndex = conversationMessages.findIndex(m => m.role === 'user');
+            if (systemText && firstUserIndex >= 0) {
+                const firstUser = conversationMessages[firstUserIndex];
+                conversationMessages[firstUserIndex] = {
+                    ...firstUser,
+                    content: typeof firstUser.content === 'string'
+                        ? `${systemText}\n\n${firstUser.content}`
+                        : [{ type: 'text', text: systemText }, ...firstUser.content]
+                };
+            } else if (systemText) {
+                conversationMessages.unshift({ role: 'user', content: systemText });
             }
-            );
+            data.messages = conversationMessages;
         }
         if (!options.dataSourceOptions?.disableDataSources) {
             data.messages = await includeImageSources(body.imageSources, data.messages, model, writable);
@@ -110,6 +123,13 @@ export const chat = async (chatBody, writable) => {
 
         if (data.imageSources) delete data.imageSources;
         if (data.videoSources) delete data.videoSources;
+        if (data.abortSignal) delete data.abortSignal;
+        // Internal-only fields: Gemini's OpenAI-compat endpoint rejects unknown
+        // top-level fields with a 400 (e.g. "Unknown name webSearchEnabled").
+        // Mirrors the stripping done in azure/openai.js.
+        delete data.dataSources;
+        delete data.mcpClientSide;
+        delete data.webSearchEnabled;
 
 
         // OpenAI compatibility endpoint uses OpenAI format - keep string content for text messages
@@ -121,7 +141,7 @@ export const chat = async (chatBody, writable) => {
             // If content is a string, convert to proper format for Gemini
             if (typeof msg.content === 'string') {
                 return {
-                    role: msg.role === 'system' ? 'user' : msg.role,
+                    role: msg.role === 'system' && !model.supportsSystemPrompts ? 'user' : msg.role,
                     content: [
                         {
                             type: "text",
@@ -207,7 +227,7 @@ export const chat = async (chatBody, writable) => {
         trace(options.requestId, ["chat", "gemini"], { modelId, url, data });
 
         // No status timer - let the actual response be the indication
-        return streamAxiosResponseToWritable(url, writable, null, data, headers);
+        return streamAxiosResponseToWritable(url, writable, null, data, headers, abortSignal);
     } catch (error) {
         console.error('Exception in chat function:', error);
 
@@ -279,14 +299,15 @@ export const chat = async (chatBody, writable) => {
     }
 }
 
-function streamAxiosResponseToWritable(url, writableStream, statusTimer, data, headers) {
+function streamAxiosResponseToWritable(url, writableStream, statusTimer, data, headers, abortSignal) {
     return new Promise((resolve, reject) => {
         axios({
             data,
             headers: headers,
             method: 'post',
             url: url,
-            responseType: 'stream'
+            responseType: 'stream',
+            ...(abortSignal ? { signal: abortSignal } : {})
         })
             .then(response => {
                 let responseEnded = false;
@@ -447,6 +468,8 @@ async function includeImageSources(imageSources, messages, model, responseStream
         // Process all images
         const imagePromises = imageSources.map(async (source) => {
             const base64Content = await getImageBase64Content(source);
+            // An image that could not be loaded must not be sent as `base64,null`.
+            if (!base64Content) return null;
             // Use source.type (e.g., "image/png") - mimeType doesn't exist on image data sources
             const mimeType = source.type || source.mimeType || 'image/png';
             return {
@@ -457,7 +480,11 @@ async function includeImageSources(imageSources, messages, model, responseStream
             };
         });
 
-        const imageContents = await Promise.all(imagePromises);
+        const imageResults = await Promise.all(imagePromises);
+        const imageContents = imageResults.filter(Boolean);
+        const loadedImageFilenames = imageFilenames.filter((_, idx) => imageResults[idx]);
+        const unavailableImageFilenames = imageFilenames.filter((_, idx) => !imageResults[idx]);
+        const loadedImageSources = imageSources.filter((_, idx) => imageResults[idx]);
 
         // Find the first user message to add images to
         const firstUserMsgIndex = messages.findIndex(m => m.role === 'user');
@@ -466,7 +493,7 @@ async function includeImageSources(imageSources, messages, model, responseStream
             const userMsg = messages[firstUserMsgIndex];
 
      
-            const imageReferenceInstruction = additionalImageInstruction(imageFilenames);
+            const imageReferenceInstruction = buildImageInstruction(loadedImageFilenames, unavailableImageFilenames);
             // Convert to the OpenAI format for multimodal content
             if (typeof userMsg.content === 'string') {
                 // Convert string content to array format
@@ -505,7 +532,7 @@ async function includeImageSources(imageSources, messages, model, responseStream
         }
 
         sendStateEventToStream(responseStream, {
-            sources: { images: { sources: imageSources.map(ds => ({ ...ds, contentKey: extractKey(ds.id) })) } }
+            sources: { images: { sources: loadedImageSources.map(ds => ({ ...ds, contentKey: extractKey(ds.id) })) } }
         });
         return messages;
     } catch (error) {
