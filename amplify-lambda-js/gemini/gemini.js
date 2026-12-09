@@ -124,6 +124,12 @@ export const chat = async (chatBody, writable, abortSignal = chatBody.abortSigna
         if (data.imageSources) delete data.imageSources;
         if (data.videoSources) delete data.videoSources;
         if (data.abortSignal) delete data.abortSignal;
+        // Internal-only fields: Gemini's OpenAI-compat endpoint rejects unknown
+        // top-level fields with a 400 (e.g. "Unknown name webSearchEnabled").
+        // Mirrors the stripping done in azure/openai.js.
+        delete data.dataSources;
+        delete data.mcpClientSide;
+        delete data.webSearchEnabled;
 
 
         // OpenAI compatibility endpoint uses OpenAI format - keep string content for text messages

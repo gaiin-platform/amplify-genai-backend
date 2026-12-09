@@ -13,6 +13,7 @@ import { detectContextOverflow, parseGuardrailSizeError, shouldCriticalLogOverfl
 import { combineMessages } from "./combineMessages.js";
 import { addCachePoints, isCachePointRejection } from "./promptCache.js";
 import { shouldRetryBedrockStream, BEDROCK_RETRY_DELAY_MS, MAX_BEDROCK_STREAM_RETRIES } from "./transientErrors.js";
+import { clampToolSchemaLimits } from "./toolSchema.js";
 
 // Re-exported for callers/tests that import it from here.
 export { combineMessages };
@@ -235,7 +236,9 @@ export const chatBedrock = async (chatBody, writable, abortSignal = chatBody.abo
                             name: fn.name,
                             description: fn.description,
                             inputSchema: {
-                                json: fn.parameters || { type: "object", properties: {} }
+                                // Oversized maxLength (common in MCP file-upload tools) makes Bedrock
+                                // reject the whole request, so clamp it. See toolSchema.js.
+                                json: clampToolSchemaLimits(fn.parameters || { type: "object", properties: {} })
                             }
                         }
                     };

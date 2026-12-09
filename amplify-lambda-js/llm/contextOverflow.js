@@ -81,10 +81,15 @@ export const isGuardrailSizeError = (message) => parseGuardrailSizeError(message
  */
 export function isThrottlingError(error) {
     if (!error) return false;
-    const message = error?.message || error?.response?.data?.error?.message || String(error) || '';
+    const message = error?.message || error?.response?.data?.error?.message || error?._parsedErrorMessage || String(error) || '';
+    const status = error.$metadata?.httpStatusCode ?? error.status ?? error.response?.status;
     return error.name === 'ThrottlingException'
         || error.__type === 'ThrottlingException'
-        || error.$metadata?.httpStatusCode === 429
+        || status === 429
+        // 402 = billing/credits problem (e.g. Gemini "prepayment credits are depleted"). Shrinking the
+        // conversation can never fix it, so it must not enter overflow recovery.
+        || status === 402
+        || /prepayment credits|exceeded your current quota|billing/i.test(message)
         || /ThrottlingException/i.test(message)
         || /too many (tokens|requests)[^.]*please wait/i.test(message)
         || /rate limit/i.test(message);
@@ -272,7 +277,8 @@ export function detectContextOverflow(error) {
     // =========================================================================
     const geminiPatterns = [
         /input context is too long/i,
-        /RESOURCE_EXHAUSTED/i,
+        // NOTE: bare RESOURCE_EXHAUSTED is intentionally NOT matched. Gemini uses that status for
+        // quota/billing/rate limits (402/429), which are not size problems.
         /payload size exceeds/i,
         /exceeds.*maximum.*tokens/i,
         /too many tokens/i,
