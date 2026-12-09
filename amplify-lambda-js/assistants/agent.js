@@ -51,10 +51,9 @@ export const constructTools = (tools) => {
     });
 
     const makeTool = (tool => {
-        // Filter out empty parameters that are not needed and will
-        // be assigned by AI
+        // Omit empty AI hints. Explicit manual values must reach validation.
         const filteredParams = Object.fromEntries(
-            Object.entries(tool.parameters || {}).filter(([_, val]) => val.value !== "")
+            Object.entries(tool.parameters || {}).filter(([_, val]) => val.mode === "manual" || val.value !== "")
         );
 
         let customName = tool.operation.name;

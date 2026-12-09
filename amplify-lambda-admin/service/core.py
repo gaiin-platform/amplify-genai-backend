@@ -12,6 +12,7 @@ from decimal import Decimal
 
 from enum import Enum
 
+from service.documentation_url import update_documentation_url
 from service.supported_models import update_supported_models, get_supported_models
 try:
     from .system_prompt_validation import update_system_prompts
@@ -127,7 +128,8 @@ def update_configs(event, context, current_user, name, data):
         config_type = AdminConfigTypes(config_type_val)
         update_data = config["data"]  # The data to update
         logger.info("Updating: %s", config_type)
-        logger.debug("Data: %s", update_data)
+        if config_type != AdminConfigTypes.USER_DOCUMENTATION_URL:
+            logger.debug("Data: %s", update_data)
 
         update_result = handle_update_config(config_type, update_data, token, invalid_users_set)
 
@@ -746,12 +748,17 @@ def handle_update_config(config_type, update_data, token, invalid_users_set):
             | AdminConfigTypes.AI_EMAIL_DOMAIN
             | AdminConfigTypes.DEFAULT_CONVERSATION_STORAGE
             | AdminConfigTypes.DEFAULT_MODELS
-            | AdminConfigTypes.USER_DOCUMENTATION_URL
             | AdminConfigTypes.DEFAULT_TIMEZONE
             | AdminConfigTypes.DEFAULT_SMART_MESSAGES
             | AdminConfigTypes.DEPLOYMENT_FEATURES ):
             logger.info("Updating %s - %s", config_type.value, update_data)
             return update_admin_config_data(config_type.value, update_data)
+
+        case AdminConfigTypes.USER_DOCUMENTATION_URL:
+            return update_documentation_url(
+                update_data,
+                lambda url: update_admin_config_data(config_type.value, url),
+            )
 
         case AdminConfigTypes.DOCUMENT_RETENTION:
             logger.info("Updating %s - %s", config_type.value, update_data)
@@ -1337,7 +1344,7 @@ def initialize_config(config_type):
                 "memory": False,
             },
             "allowClassicUiSwitch": True,
-            "routingEnabled": False,
+            "routingEnabled": True,
         }
     else:
         raise ValueError(f"Unknown config type: {config_type}")
@@ -1516,7 +1523,11 @@ def get_user_feature_flags(event, context, current_user, name, data):
             dep_data = dep_response["Item"].get("data", {})
         else:
             dep_data = initialize_config(AdminConfigTypes.DEPLOYMENT_FEATURES)
-        user_feature_flags["deploymentFeatures"] = dep_data
+        routing_enabled = dep_data.get("routingEnabled")
+        user_feature_flags["deploymentFeatures"] = {
+            **dep_data,
+            "routingEnabled": routing_enabled if isinstance(routing_enabled, bool) else True,
+        }
     except Exception as dep_err:
         logger.warning("Could not load deploymentFeatures config: %s", dep_err)
         user_feature_flags["deploymentFeatures"] = {
@@ -1529,7 +1540,8 @@ def get_user_feature_flags(event, context, current_user, name, data):
                 "memory": True,
             },
             "allowClassicUiSwitch": True,
-            "routingEnabled": False,
+            # The chat service disables routing on read failure. Omit the unverified
+            # switch here so clients do not mistake a failed read for an admin opt-out.
         }
 
     logger.debug("users: %s", user_feature_flags)
