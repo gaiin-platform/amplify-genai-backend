@@ -2,6 +2,7 @@ import os
 import json
 import boto3
 from datetime import datetime, timezone
+from urllib.parse import unquote_plus
 from botocore.exceptions import ClientError
 
 dynamodb = boto3.resource("dynamodb")
@@ -26,6 +27,10 @@ def handle_pptx_upload(event, context):
         s3_info = record.get("s3", {})
         bucket_name = s3_info.get("bucket", {}).get("name")
         object_key = s3_info.get("object", {}).get("key")
+        # S3 event notifications URL-encode the key (a space arrives as "+"), so decode it
+        # before using it to look up the object or to name the template.
+        if object_key:
+            object_key = unquote_plus(object_key)
 
         if not bucket_name or not object_key:
             logger.warning("Skipping record: missing bucket_name or object_key.")
