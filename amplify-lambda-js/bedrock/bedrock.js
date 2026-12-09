@@ -12,6 +12,7 @@ import { extractBedrockResponseDiagnostics, captureRawResponseMiddleware, captur
 import { detectContextOverflow, parseGuardrailSizeError, shouldCriticalLogOverflow } from "../llm/contextOverflow.js";
 import { combineMessages } from "./combineMessages.js";
 import { addCachePoints, isCachePointRejection } from "./promptCache.js";
+import { shouldRetryBedrockStream, BEDROCK_RETRY_DELAY_MS, MAX_BEDROCK_STREAM_RETRIES } from "./transientErrors.js";
 import { clampToolSchemaLimits } from "./toolSchema.js";
 
 // Re-exported for callers/tests that import it from here.
@@ -305,30 +306,46 @@ export const chatBedrock = async (chatBody, writable, abortSignal = chatBody.abo
             }
         });
 
-        let response;
-        try {
-            response = await client.send(
-                new ConverseStreamCommand(input),
-                abortSignal ? { abortSignal } : undefined
-            );
-        } catch (sendError) {
-            if (input === uncachedInput || !isCachePointRejection(sendError)) throw sendError;
-            logger.warn(`Bedrock rejected a cache point for ${currentModel.id}; retrying without prompt caching: ${sendError.message}`);
-            input = uncachedInput;
-            response = await client.send(
-                new ConverseStreamCommand(input),
-                abortSignal ? { abortSignal } : undefined
-            );
-        }
-
-        // Process stream events (SDK v3.1000+ returns parsed event objects directly)
-        for await (const event of response.stream) {
-            const jsonString = JSON.stringify(event);
-            // Debug: Log chunks that contain tool-related events
-            if (jsonString.includes('toolUse') || jsonString.includes('contentBlockStart') || jsonString.includes('contentBlockStop')) {
-                logger.debug(`🔧 Bedrock tool-related chunk: ${jsonString.substring(0, 500)}`);
+        const openStream = async () => {
+            try {
+                return await client.send(
+                    new ConverseStreamCommand(input),
+                    abortSignal ? { abortSignal } : undefined
+                );
+            } catch (sendError) {
+                if (input === uncachedInput || !isCachePointRejection(sendError)) throw sendError;
+                logger.warn(`Bedrock rejected a cache point for ${currentModel.id}; retrying without prompt caching: ${sendError.message}`);
+                input = uncachedInput;
+                return await client.send(
+                    new ConverseStreamCommand(input),
+                    abortSignal ? { abortSignal } : undefined
+                );
             }
-            writable.write(`data: ${jsonString}\n\n`);
+        };
+
+        // A provider-side failure before the first event reaches the client is sent once more (the SDK's own
+        // retries only cover the initial request, not an error frame inside an HTTP 200 stream).
+        for (let attempt = 0; ; attempt++) {
+            let eventsWritten = false;
+            try {
+                const response = await openStream();
+
+                // Process stream events (SDK v3.1000+ returns parsed event objects directly)
+                for await (const event of response.stream) {
+                    const jsonString = JSON.stringify(event);
+                    // Debug: Log chunks that contain tool-related events
+                    if (jsonString.includes('toolUse') || jsonString.includes('contentBlockStart') || jsonString.includes('contentBlockStop')) {
+                        logger.debug(`🔧 Bedrock tool-related chunk: ${jsonString.substring(0, 500)}`);
+                    }
+                    eventsWritten = true;
+                    writable.write(`data: ${jsonString}\n\n`);
+                }
+                break;
+            } catch (streamError) {
+                if (!shouldRetryBedrockStream({ error: streamError, eventsWritten, attempt, aborted: abortSignal?.aborted === true })) throw streamError;
+                logger.warn(`Bedrock ${currentModel.id} failed before sending anything (${String(streamError.message).split('\n')[0]}); retrying (${attempt + 1}/${MAX_BEDROCK_STREAM_RETRIES})`);
+                await new Promise(resolve => setTimeout(resolve, BEDROCK_RETRY_DELAY_MS + Math.floor(Math.random() * 250)));
+            }
         }
         writable.end();
          
