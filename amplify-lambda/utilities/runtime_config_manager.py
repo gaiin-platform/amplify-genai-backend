@@ -9,7 +9,11 @@ import boto3
 import json
 import logging
 import os
+import random
+import time
 from typing import Dict, Optional, List
+
+from botocore.exceptions import ClientError
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
@@ -20,36 +24,131 @@ apigateway = boto3.client('apigateway')
 _api_gateway_cache = {}
 
 
-def find_resource_by_path(api_id: str, target_path: str) -> Optional[str]:
+# API Gateway's GetResources is limited to 5 requests every 2 seconds per account
+# (a fixed AWS limit that cannot be raised). Keep the number of calls minimal and
+# retry throttles instead of misreporting them as "resource not found".
+RESOURCES_PAGE_SIZE = 500  # API maximum; default is 25 (=10 calls for ~240 resources)
+THROTTLE_MAX_ATTEMPTS = 5
+THROTTLE_BASE_DELAY_S = 0.5
+THROTTLE_MAX_DELAY_S = 8.0
+THROTTLE_ERROR_CODES = {'TooManyRequestsException', 'ThrottlingException', 'Throttling'}
+
+
+class ApiGatewayThrottledError(Exception):
+    """API Gateway kept throttling the request after all retries were used."""
+
+
+def _is_throttle_error(error: Exception) -> bool:
+    return (
+        isinstance(error, ClientError)
+        and error.response.get('Error', {}).get('Code') in THROTTLE_ERROR_CODES
+    )
+
+
+def list_resource_paths(api_id: str) -> Dict[str, str]:
+    """
+    Return a {path: resource_id} map for every resource of a REST API.
+
+    Uses the maximum page size so the listing is normally a single API call, and
+    retries with exponential backoff and jitter when API Gateway throttles.
+
+    Raises:
+        ApiGatewayThrottledError: if still throttled after THROTTLE_MAX_ATTEMPTS.
+        ClientError: for any other API error.
+    """
+    for attempt in range(1, THROTTLE_MAX_ATTEMPTS + 1):
+        try:
+            paginator = apigateway.get_paginator('get_resources')
+            resources = {}
+            for page in paginator.paginate(
+                restApiId=api_id,
+                PaginationConfig={'PageSize': RESOURCES_PAGE_SIZE}
+            ):
+                for resource in page.get('items', []):
+                    if resource.get('path'):
+                        resources[resource['path']] = resource['id']
+            return resources
+        except ClientError as e:
+            if not _is_throttle_error(e):
+                raise
+            if attempt == THROTTLE_MAX_ATTEMPTS:
+                raise ApiGatewayThrottledError(
+                    f"API Gateway throttled GetResources for REST API {api_id} after "
+                    f"{THROTTLE_MAX_ATTEMPTS} attempts (account limit is 5 requests per "
+                    f"2 seconds and cannot be raised). Re-run the deployment."
+                ) from e
+            delay = min(THROTTLE_MAX_DELAY_S, THROTTLE_BASE_DELAY_S * 2 ** (attempt - 1))
+            delay += random.uniform(0, delay / 2)
+            logger.warning(
+                f"GetResources throttled (attempt {attempt}/{THROTTLE_MAX_ATTEMPTS}), "
+                f"retrying in {delay:.2f}s"
+            )
+            time.sleep(delay)
+
+
+class ResourceIndex:
+    """
+    Lazily-loaded path -> resource id lookup for one REST API.
+
+    Create one per invocation: the resources are listed once, on first use, and
+    reused for every function, rather than re-listing the API per function. It is
+    deliberately not cached across warm invocations, since deployments add resources.
+    """
+
+    def __init__(self, api_id: str):
+        self.api_id = api_id
+        self._paths: Optional[Dict[str, str]] = None
+        self._error: Optional[Exception] = None
+
+    def get(self, target_path: str) -> Optional[str]:
+        if self._error is not None:
+            # Listing already failed in this invocation; don't hammer a throttled API
+            # once per remaining function.
+            raise self._error
+        if self._paths is None:
+            try:
+                self._paths = list_resource_paths(self.api_id)
+            except Exception as e:
+                self._error = e
+                raise
+        return self._paths.get(target_path)
+
+
+def find_resource_by_path(
+    api_id: str,
+    target_path: str,
+    resource_index: Optional[ResourceIndex] = None
+) -> Optional[str]:
     """
     Find API Gateway resource ID by path.
 
     Args:
         api_id: API Gateway REST API ID
         target_path: Resource path (e.g., '/integrations/user/files/upload')
+        resource_index: Shared per-invocation index. Pass one when looking up several
+            paths so the API is only listed once.
 
     Returns:
-        Resource ID or None if not found
+        Resource ID, or None if the API has no resource at that path.
+
+    Raises:
+        ApiGatewayThrottledError / ClientError: if the resources could not be listed.
+        A failure to list is NOT reported as "not found".
     """
-    try:
-        # Normalize path (ensure leading slash)
-        if not target_path.startswith('/'):
-            target_path = '/' + target_path
+    # Normalize path (ensure leading slash)
+    if not target_path.startswith('/'):
+        target_path = '/' + target_path
 
-        paginator = apigateway.get_paginator('get_resources')
+    if resource_index is None:
+        resource_index = ResourceIndex(api_id)
 
-        for page in paginator.paginate(restApiId=api_id):
-            for resource in page.get('items', []):
-                if resource.get('path') == target_path:
-                    logger.info(f"Found resource: {target_path} -> {resource['id']}")
-                    return resource['id']
+    resource_id = resource_index.get(target_path)
+    if resource_id:
+        logger.info(f"Found resource: {target_path} -> {resource_id}")
+        return resource_id
 
-        logger.warning(f"Resource not found: {target_path}")
-        return None
-
-    except Exception as e:
-        logger.error(f"Error finding resource: {e}")
-        return None
+    logger.warning(f"Resource not found: {target_path}")
+    return None
 
 
 def extend_api_gateway_timeout(
@@ -58,7 +157,8 @@ def extend_api_gateway_timeout(
     method: str,
     lambda_timeout: int,
     function_name: str,
-    max_timeout_override: int = None
+    max_timeout_override: int = None,
+    resource_index: Optional[ResourceIndex] = None
 ) -> Dict:
     """
     Check and extend API Gateway integration timeout if needed.
@@ -70,6 +170,7 @@ def extend_api_gateway_timeout(
         lambda_timeout: Lambda function timeout in seconds
         function_name: Lambda function name (for logging)
         max_timeout_override: Override max timeout for streaming endpoints (from env var)
+        resource_index: Shared per-invocation ResourceIndex (avoids re-listing the API per function)
 
     Returns:
         Dict with status, message, and details
@@ -87,7 +188,7 @@ def extend_api_gateway_timeout(
 
     try:
         # Find resource by path
-        resource_id = find_resource_by_path(api_id, resource_path)
+        resource_id = find_resource_by_path(api_id, resource_path, resource_index)
         if not resource_id:
             return {
                 'status': 'error',
@@ -294,6 +395,9 @@ def handle_cloudformation_request(event: Dict, context) -> Dict:
             'Message': 'No functions to configure'
         })
 
+    # One shared index so the API's resources are listed once, not once per function
+    resource_index = ResourceIndex(api_id)
+
     # Process each function
     results = []
     for func in functions:
@@ -307,7 +411,8 @@ def handle_cloudformation_request(event: Dict, context) -> Dict:
             method=func.get('method', 'GET'),
             lambda_timeout=lambda_timeout,
             function_name=func.get('name', 'unknown'),
-            max_timeout_override=max_timeout_override
+            max_timeout_override=max_timeout_override,
+            resource_index=resource_index
         )
         results.append(result)
 
