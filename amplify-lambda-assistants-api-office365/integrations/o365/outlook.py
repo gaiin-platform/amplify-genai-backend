@@ -3,6 +3,7 @@ import json
 import requests
 from typing import Dict, List, Optional, Union
 from datetime import datetime
+from urllib.parse import quote
 from integrations.oauth import get_ms_graph_session
 from integrations.o365.html_utils import html_to_plain_text, markdown_to_html
 from integrations.o365.admin_config import get_default_timezone_windows
@@ -1182,6 +1183,116 @@ def get_folder_details(
         return response.json()
     except requests.RequestException as e:
         raise OutlookError(f"Network error while retrieving folder details: {str(e)}")
+
+
+MAX_MAIL_FOLDER_NAME_LENGTH = 255
+
+
+def _is_folder_exists_response(response: requests.Response) -> bool:
+    """True when a Graph error response means a folder with that name already exists."""
+    if response.status_code == 409:
+        return True
+    try:
+        error_code = (response.json() or {}).get("error", {}).get("code")
+    except ValueError:
+        return False
+    return error_code == "ErrorFolderExists"
+
+
+def _format_mail_folder(folder: Dict, created: bool) -> Dict:
+    return {
+        "id": folder.get("id"),
+        "displayName": folder.get("displayName"),
+        "parentFolderId": folder.get("parentFolderId"),
+        "created": created,
+    }
+
+
+def create_mail_folder(
+    current_user: str,
+    folder_name: str,
+    parent_folder_id: Optional[str] = None,
+    access_token: str = None,
+) -> Dict:
+    """
+    Creates a mail folder, either at the top level of the mailbox or as a child of
+    an existing folder. If a folder with that name already exists under the parent,
+    the existing folder is returned instead of an error.
+
+    Args:
+        current_user: User identifier
+        folder_name: Display name of the new folder
+        parent_folder_id: Optional parent folder ID or well-known name (e.g. "inbox").
+            Omit to create a top-level folder.
+        access_token: Optional access token
+
+    Returns:
+        Dict with id, displayName, parentFolderId and created (True if the folder
+        was created now, False if it already existed)
+
+    Raises:
+        OutlookError: If the name is invalid, the folder cannot be created, or a
+            name conflict is reported but the existing folder cannot be found
+    """
+    if not isinstance(folder_name, str) or not folder_name.strip():
+        raise OutlookError("folder_name is required and must not be empty")
+    folder_name = folder_name.strip()
+    if len(folder_name) > MAX_MAIL_FOLDER_NAME_LENGTH:
+        raise OutlookError(
+            f"folder_name is too long (maximum {MAX_MAIL_FOLDER_NAME_LENGTH} characters)"
+        )
+
+    parent_folder_id = parent_folder_id.strip() if isinstance(parent_folder_id, str) else None
+
+    try:
+        session = get_ms_graph_session(current_user, integration_name, access_token)
+
+        if parent_folder_id:
+            collection_url = (
+                f"{GRAPH_ENDPOINT}/me/mailFolders/"
+                f"{quote(parent_folder_id, safe='')}/childFolders"
+            )
+        else:
+            collection_url = f"{GRAPH_ENDPOINT}/me/mailFolders"
+
+        response = session.post(collection_url, json={"displayName": folder_name})
+
+        if response.ok:
+            return _format_mail_folder(response.json(), created=True)
+
+        # A name collision is an expected condition, not a failure: return the
+        # existing folder so re-running the same request is harmless. This must be
+        # checked before handle_graph_error, which would raise a generic error.
+        if not _is_folder_exists_response(response):
+            handle_graph_error(response)
+
+        try:
+            conflict_message = response.json().get("error", {}).get("message", "")
+        except ValueError:
+            conflict_message = ""
+
+        wanted = folder_name.casefold()
+        url = collection_url
+        while url:
+            lookup = session.get(
+                url,
+                params={"$top": 100, "includeHiddenFolders": "true"} if "?" not in url else None,
+            )
+            if not lookup.ok:
+                handle_graph_error(lookup)
+            data = lookup.json()
+            for folder in data.get("value", []):
+                if (folder.get("displayName") or "").casefold() == wanted:
+                    return _format_mail_folder(folder, created=False)
+            url = data.get("@odata.nextLink")
+
+        raise OutlookError(
+            f"Could not create mail folder '{folder_name}': Graph reported a name "
+            f"conflict but no existing folder with that name was found"
+            f"{': ' + conflict_message if conflict_message else ''}"
+        )
+    except requests.RequestException as e:
+        raise OutlookError(f"Network error while creating mail folder: {str(e)}")
 
 
 def add_attachment(

@@ -78,6 +78,7 @@ from integrations.o365.onenote import (
 from integrations.o365.outlook import (
     add_attachment,
     create_draft,
+    create_mail_folder,
     delete_attachment,
     delete_message,
     download_attachment,
@@ -2669,6 +2670,35 @@ def list_folders_handler(current_user, data):
 )
 def get_folder_details_handler(current_user, data):
     return common_handler(get_folder_details, folder_id=None)(current_user, data)
+
+
+@api_tool(
+    path="/microsoft/integrations/create_mail_folder",
+    tags=["default", "integration", "microsoft_outlook", "microsoft_outlook_write"],
+    name="microsoftCreateMailFolder",
+    description="Creates an Outlook mail folder, either at the top level of the mailbox or as a subfolder of an existing folder. "
+    "Returns the folder id, which can be passed to microsoftMoveMessage as destination_folder_id. "
+    "If a folder with that name already exists under the parent, the existing folder is returned "
+    "(created is false) instead of an error.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "folder_name": {
+                "type": "string",
+                "description": "Display name of the folder to create (required)",
+            },
+            "parent_folder_id": {
+                "type": "string",
+                "description": "Parent folder ID or well-known name such as inbox (optional; omit to create a top-level folder)",
+            },
+        },
+        "required": ["folder_name"],
+    },
+)
+def create_mail_folder_handler(current_user, data):
+    return common_handler(create_mail_folder, folder_name=None, parent_folder_id=None)(
+        current_user, data
+    )
 
 
 @api_tool(
