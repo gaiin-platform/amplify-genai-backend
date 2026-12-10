@@ -18,7 +18,7 @@ Warning levels. A resource change is "destructive" when
   * Action is "Modify" and Replacement is "True" or "Conditional"
     (a replacement deletes the resource and creates a new, empty one).
 
-Every destructive change is RED unless one of two narrow rules in
+Every destructive change is RED unless one of three narrow rules in
 deploy-config.json applies:
   * conditional_replacement_noise: resource types that report
     Replacement "Conditional" on every deploy. A change is demoted to a note
@@ -26,7 +26,11 @@ deploy-config.json applies:
     "Conditional". A Remove or a Replacement "True" is never demoted.
   * always_ignored_removals: resource types whose Remove is expected on every
     deploy (AWS::ApiGateway::Deployment).
-Both lists need exact type names. Wildcards are rejected.
+  * expected_replacements: resource types that are replaced by design whenever
+    they change (AWS::Lambda::LayerVersion: a layer version is immutable, so a
+    change publishes a new one). Only a Modify with Replacement "True" or
+    "Conditional" is shown as a note. A Remove stays red.
+All lists need exact type names. Wildcards are rejected.
 
 Decision. On top of the warning levels, every analysis ends in one decision that the
 workflow acts on:
@@ -66,6 +70,7 @@ def load_rules(config_path: str = DEFAULT_CONFIG) -> dict:
     rules = {
         "noise": dict(config.get("conditional_replacement_noise", {})),
         "ignored_removals": dict(config.get("always_ignored_removals", {})),
+        "expected": dict(config.get("expected_replacements", {})),
         # None (missing or empty) means "unknown": every red change holds the change set.
         "stateful": list(stateful) if stateful else None,
     }
@@ -93,12 +98,14 @@ def holds_data(resource_type: str, rules: dict) -> bool:
 
 
 def classify(change: dict, rules: dict) -> str | None:
-    """Return 'red', 'noise', 'ignored', or None when the change is not destructive."""
+    """Return 'red', 'noise', 'expected', 'ignored', or None when the change is not destructive."""
     action = change.get("Action")
     replacement = change.get("Replacement")
     resource_type = change.get("ResourceType", "")
     if action == "Remove":
         return "ignored" if resource_type in rules["ignored_removals"] else "red"
+    if action == "Modify" and replacement in ("True", "Conditional") and resource_type in rules.get("expected", {}):
+        return "expected"
     if action == "Modify" and replacement == "True":
         return "red"
     if action == "Modify" and replacement == "Conditional":
@@ -175,7 +182,7 @@ def analyze(
         outcome = "failed"
 
     counts = {"Add": 0, "Modify": 0, "Remove": 0, "Other": 0}
-    rows, destructive, demoted, ignored, data_risk = [], [], [], [], []
+    rows, destructive, demoted, ignored, data_risk, expected = [], [], [], [], [], []
     for change in changes:
         action = change.get("Action", "Unknown")
         counts[action if action in counts else "Other"] += 1
@@ -196,6 +203,8 @@ def analyze(
                 data_risk.append(row)
         elif level == "noise":
             demoted.append(row)
+        elif level == "expected":
+            expected.append(row)
         elif level == "ignored":
             ignored.append(row)
         rows.append(row)
@@ -223,6 +232,7 @@ def analyze(
         "destructive": destructive,
         "data_risk": data_risk,
         "demoted": demoted,
+        "expected": expected,
         "ignored_destructive": ignored,
         "changes": rows,
         "stack_last_updated": stack_updated,
@@ -325,6 +335,17 @@ def render_summary(result: dict) -> str:
             "They are not expected to be replaced. See `conditional_replacement_noise` in deploy-config.json.",
         ]
         lines += [f"> - {entry}" for entry in _type_counts(demoted)]
+        lines.append("")
+
+    expected = result.get("expected") or []
+    if expected:
+        lines += [
+            "> [!NOTE]",
+            f"> {len(expected)} resource(s) are replaced by a new one, which is normal for their type. "
+            "The new one takes over in the same update and no data is lost. "
+            "See `expected_replacements` in deploy-config.json.",
+        ]
+        lines += [f"> - {entry}" for entry in _type_counts(expected)]
         lines.append("")
 
     lines += ["| Action | Replacement | Resource type | Logical ID |", "|---|---|---|---|"]
@@ -486,7 +507,7 @@ def render_overview(order: list[str], results: dict[str, dict]) -> str:
             warn = f"**{len(result['destructive'])}**" if result["destructive"] else "0"
             lines.append(
                 f"| {step} | `{name}` | `{result['stack_name']}` | {name_cell} | "
-                f"{counts['Add']} | {counts['Modify']} | {counts['Remove']} | {warn} | {len(result.get('demoted') or [])} "
+                f"{counts['Add']} | {counts['Modify']} | {counts['Remove']} | {warn} | {len(result.get('demoted') or []) + len(result.get('expected') or [])} "
                 f"| {status} |"
             )
         if blocks and blocker is None:
