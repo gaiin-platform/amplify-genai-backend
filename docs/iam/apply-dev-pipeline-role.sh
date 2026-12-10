@@ -8,8 +8,8 @@
 # See "Setting up the role for automatic execution" in docs/deployment-pipeline.md.
 #
 # What --apply does, in order. Every step can be run again safely.
-#   1. Creates (or updates) two managed policies from the JSON files next to this script.
-#   2. Attaches both to the pipeline role.
+#   1. Creates (or updates) three managed policies from the JSON files next to this script.
+#   2. Attaches them to the pipeline role.
 #   3. Removes only cloudformation:ExecuteChangeSet from the role's explicit Deny.
 #      UpdateStack and DeleteStack stay denied. The old policy is saved to a backup file.
 #   4. Checks the result with the IAM policy simulator, which changes nothing.
@@ -20,6 +20,7 @@ set -euo pipefail
 ROLE="${ROLE:-amplify-backend-dev-changesets}"
 DEP_NAME="${DEP_NAME:-v6}"
 REGION="${AWS_REGION:-${AWS_DEFAULT_REGION:-us-east-1}}"
+export AWS_DEFAULT_REGION="$REGION"   # every call below uses this region
 INLINE_POLICY="${INLINE_POLICY:-changeset-create-only}"
 PREFIX="${POLICY_PREFIX:-amplify-backend-dev-pipeline-execute}"
 APPLY=false
@@ -32,6 +33,19 @@ for tool in aws jq; do
 done
 
 ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text)"
+
+# The custom API domain that amplify-lambda's domain manager plugin reads and re-points.
+# Set DOMAIN_NAME yourself to skip the lookup. The parameter is regional, so the region is explicit.
+if [ -z "${DOMAIN_NAME:-}" ]; then
+  if ! DOMAIN_NAME="$(aws ssm get-parameter --region "$REGION" --name /amplify/dev/CUSTOM_API_DOMAIN \
+        --query Parameter.Value --output text 2>&1)"; then
+    echo "Could not read the SSM parameter /amplify/dev/CUSTOM_API_DOMAIN in $REGION:" >&2
+    echo "  $DOMAIN_NAME" >&2
+    echo "Run again with the API domain, for example:  DOMAIN_NAME=api.example.org $0 --apply" >&2
+    echo "Find it with:  aws apigateway get-domain-names --region $REGION --query 'items[].domainName'" >&2
+    exit 1
+  fi
+fi
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 say() { printf '\n== %s\n' "$*"; }
@@ -40,6 +54,7 @@ echo "Account:  $ACCOUNT_ID"
 echo "Region:   $REGION"
 echo "Role:     $ROLE"
 echo "Resources named: amplify-$DEP_NAME-*"
+echo "API domain: $DOMAIN_NAME"
 $APPLY && echo "Mode:     APPLY (changes will be made)" || echo "Mode:     DRY RUN (nothing will be changed)"
 
 aws iam get-role --role-name "$ROLE" >/dev/null \
@@ -47,13 +62,16 @@ aws iam get-role --role-name "$ROLE" >/dev/null \
 
 # ---- 1. render the two policies -------------------------------------------------
 say "1. Policies"
-for kind in compute data; do
-  src="$HERE/dev-pipeline-execute-$kind-policy.json"
+for kind in compute data domain; do
+  case "$kind" in
+    domain) src="$HERE/dev-pipeline-domain-manager-policy.json"; name="$PREFIX-domain-manager" ;;
+    *)      src="$HERE/dev-pipeline-execute-$kind-policy.json";   name="$PREFIX-$kind" ;;
+  esac
   out="$WORK/$kind.json"
-  sed -e "s/<ACCOUNT_ID>/$ACCOUNT_ID/g" -e "s/<REGION>/$REGION/g" -e "s/<DEP_NAME>/$DEP_NAME/g" "$src" > "$out"
+  sed -e "s/<ACCOUNT_ID>/$ACCOUNT_ID/g" -e "s/<REGION>/$REGION/g" -e "s/<DEP_NAME>/$DEP_NAME/g" \
+      -e "s/<DOMAIN_NAME>/$DOMAIN_NAME/g" "$src" > "$out"
   jq -e . "$out" >/dev/null
   if grep -q '<[A-Z_]*>' "$out"; then echo "Unreplaced placeholder in $src" >&2; exit 1; fi
-  name="$PREFIX-$kind"
   arn="arn:aws:iam::$ACCOUNT_ID:policy/$name"
   size="$(tr -d ' \n\t' < "$out" | wc -c | tr -d ' ')"
   if aws iam get-policy --policy-arn "$arn" >/dev/null 2>&1; then
@@ -83,12 +101,12 @@ done
 # ---- 2. attach ---------------------------------------------------------------------
 say "2. Attach to $ROLE"
 attached="$(aws iam list-attached-role-policies --role-name "$ROLE" --query 'AttachedPolicies[].PolicyArn' --output text)"
-for kind in compute data; do
-  arn="arn:aws:iam::$ACCOUNT_ID:policy/$PREFIX-$kind"
+for name in "$PREFIX-compute" "$PREFIX-data" "$PREFIX-domain-manager"; do
+  arn="arn:aws:iam::$ACCOUNT_ID:policy/$name"
   if grep -qF "$arn" <<<"$attached"; then
-    echo "$PREFIX-$kind: already attached"
+    echo "$name: already attached"
   else
-    echo "$PREFIX-$kind: will be attached"
+    echo "$name: will be attached"
     $APPLY && { aws iam attach-role-policy --role-name "$ROLE" --policy-arn "$arn"; echo "  attached"; }
   fi
 done
@@ -125,11 +143,15 @@ else
   ROLE_ARN="arn:aws:iam::$ACCOUNT_ID:role/$ROLE"
   stack="arn:aws:cloudformation:$REGION:$ACCOUNT_ID:stack/amplify-$DEP_NAME-admin-dev/00000000-0000-0000-0000-000000000000"
   fail=0
+  skipped=false
   check() {  # action  resource  expected-decision  [extra simulator args...]
     local action="$1" resource="$2" want="$3"; shift 3
     local got
     got="$(aws iam simulate-principal-policy --policy-source-arn "$ROLE_ARN" --action-names "$action" \
             --resource-arns "$resource" "$@" --query 'EvaluationResults[0].EvalDecision' --output text 2>&1)" || true
+    case "$got" in
+      *AccessDenied*|*"not authorized"*) skipped=true; return 0 ;;   # we may not run the simulator
+    esac
     if [ "$got" = "$want" ]; then printf 'ok    %-34s %s\n' "$action" "$want"
     else printf 'FAIL  %-34s expected %s, got %s\n' "$action" "$want" "$got"; fail=1; fi
   }
@@ -142,10 +164,19 @@ else
   check dynamodb:PutItem "arn:aws:dynamodb:$REGION:$ACCOUNT_ID:table/amplify-$DEP_NAME-admin-dev-x" implicitDeny
   check s3:DeleteBucket "arn:aws:s3:::amplify-$DEP_NAME-lambda-dev-x" explicitDeny
   check s3:GetObject "arn:aws:s3:::amplify-$DEP_NAME-lambda-dev-x/key" implicitDeny
-  if [ "$fail" -ne 0 ]; then
+  check apigateway:GET "arn:aws:apigateway:$REGION::/domainnames/$DOMAIN_NAME" allowed
+  check apigateway:PATCH "arn:aws:apigateway:$REGION::/domainnames/$DOMAIN_NAME/basepathmappings/(none)" allowed
+  check apigateway:DELETE "arn:aws:apigateway:$REGION::/domainnames/$DOMAIN_NAME" implicitDeny
+  check route53:ChangeResourceRecordSets "arn:aws:route53:::hostedzone/Z0000000000" implicitDeny
+  if $skipped; then
+    echo "Skipped: your role cannot run the IAM policy simulator (iam:SimulatePrincipalPolicy)."
+    echo "The changes above were still applied. To check them, run this script as a role that can,"
+    echo "or confirm with the first pipeline runs (see docs/deployment-pipeline.md)."
+  elif [ "$fail" -ne 0 ]; then
     echo; echo "Some checks failed. Do not turn automatic execution on yet." >&2; exit 1
+  else
+    echo "All checks passed."
   fi
-  echo "All checks passed."
 fi
 
 say "Done"
