@@ -92,6 +92,7 @@ from integrations.o365.outlook import (
     search_messages,
     send_draft,
     send_mail,
+    update_draft,
     update_message,
 )
 from integrations.o365.outlook import get_attachments as get_attachments_outlook
@@ -2524,6 +2525,73 @@ def create_draft_handler(current_user, data):
         importance="normal",
         content_type="html",
         reply_to_message_id=None,
+    )(current_user, data)
+
+
+@api_tool(
+    path="/microsoft/integrations/update_draft",
+    tags=["default", "integration", "microsoft_outlook", "microsoft_outlook_write"],
+    name="microsoftUpdateDraft",
+    description="Edits an existing draft email message. Only the fields you supply are changed; omitted fields are left as they are, "
+    "and an empty list for a recipient field clears it. Refuses to edit a message that is not a draft. "
+    "A new body replaces the entire body. For a reply draft this includes the quoted original message, "
+    "so first read the draft with microsoftGetMessageDetails and include the quoted text in the new body if it should be kept.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "draft_id": {
+                "type": "string",
+                "description": "ID of the draft to edit (required)",
+            },
+            "subject": {
+                "type": "string",
+                "description": "New subject (optional)",
+            },
+            "body": {
+                "type": "string",
+                "description": "New body content, replacing the whole existing body (optional)",
+            },
+            "content_type": {
+                "type": "string",
+                "enum": ["text", "html"],
+                "default": "html",
+                "description": "Content type of body (text or html) (optional, defaults to html)",
+            },
+            "to_recipients": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "New list of recipient email addresses; an empty list clears the field (optional)",
+            },
+            "cc_recipients": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "New list of CC email addresses; an empty list clears the field (optional)",
+            },
+            "bcc_recipients": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "New list of BCC email addresses; an empty list clears the field (optional)",
+            },
+            "importance": {
+                "type": "string",
+                "enum": ["low", "normal", "high"],
+                "description": "New importance (optional)",
+            },
+        },
+        "required": ["draft_id"],
+    },
+)
+def update_draft_handler(current_user, data):
+    return common_handler(
+        update_draft,
+        draft_id=None,
+        subject=None,
+        body=None,
+        content_type="html",
+        to_recipients=None,
+        cc_recipients=None,
+        bcc_recipients=None,
+        importance=None,
     )(current_user, data)
 
 

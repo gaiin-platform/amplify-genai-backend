@@ -3,6 +3,7 @@ import json
 import requests
 from typing import Dict, List, Optional, Union
 from datetime import datetime
+from urllib.parse import quote
 from integrations.oauth import get_ms_graph_session
 from integrations.o365.html_utils import html_to_plain_text, markdown_to_html
 from integrations.o365.admin_config import get_default_timezone_windows
@@ -942,6 +943,123 @@ def create_draft(
             }
     except requests.RequestException as e:
         raise OutlookError(f"Network error while creating draft: {str(e)}")
+
+
+def update_draft(
+    current_user: str,
+    draft_id: str,
+    subject: Optional[str] = None,
+    body: Optional[str] = None,
+    content_type: str = "html",
+    to_recipients: Optional[List[str]] = None,
+    cc_recipients: Optional[List[str]] = None,
+    bcc_recipients: Optional[List[str]] = None,
+    importance: Optional[str] = None,
+    access_token: str = None,
+) -> Dict:
+    """
+    Edits an existing draft message. Only the fields that are supplied are changed;
+    a field left as None is not touched, and an empty recipient list clears that
+    recipient field.
+
+    Patching the body replaces the whole body. For a reply draft this includes the
+    quoted original message, so include the quote in the new body to keep it.
+
+    Args:
+        current_user: User identifier
+        draft_id: ID of the draft to edit
+        subject: New subject
+        body: New body content (markdown is converted to HTML when content_type is 'html')
+        content_type: Content type of body ('text' or 'html')
+        to_recipients: New list of primary recipient email addresses ([] clears)
+        cc_recipients: New list of CC recipient email addresses ([] clears)
+        bcc_recipients: New list of BCC recipient email addresses ([] clears)
+        importance: New importance level ('low', 'normal', 'high')
+        access_token: Optional access token
+
+    Returns:
+        Dict with message_id, subject, isDraft and updated_fields
+
+    Raises:
+        MessageNotFoundError / OutlookError: If the draft cannot be found
+        OutlookError: If nothing to change was supplied, the input is invalid, the
+            message is not a draft, or the update fails
+    """
+    if not isinstance(draft_id, str) or not draft_id.strip():
+        raise OutlookError("draft_id is required")
+    draft_id = draft_id.strip()
+
+    payload = {}
+    updated_fields = []
+
+    if subject is not None:
+        payload["subject"] = subject
+        updated_fields.append("subject")
+
+    if body is not None:
+        use_html = (content_type or "html").lower() == "html"
+        if use_html and body and not body.lstrip().startswith('<'):
+            body = markdown_to_html(body)
+        payload["body"] = {"contentType": "HTML" if use_html else "Text", "content": body}
+        updated_fields.append("body")
+
+    for field_name, graph_name, addresses in (
+        ("to_recipients", "toRecipients", to_recipients),
+        ("cc_recipients", "ccRecipients", cc_recipients),
+        ("bcc_recipients", "bccRecipients", bcc_recipients),
+    ):
+        if addresses is None:
+            continue
+        if not isinstance(addresses, list):
+            raise OutlookError(f"{field_name} must be a list of email addresses")
+        for addr in addresses:
+            if not isinstance(addr, str) or "@" not in addr:
+                raise OutlookError(f"Invalid email address format: {addr}")
+        payload[graph_name] = [{"emailAddress": {"address": addr}} for addr in addresses]
+        updated_fields.append(field_name)
+
+    if importance is not None:
+        normalized_importance = str(importance).strip().lower()
+        if normalized_importance not in ["low", "normal", "high"]:
+            raise OutlookError("Invalid importance level")
+        payload["importance"] = normalized_importance
+        updated_fields.append("importance")
+
+    if not payload:
+        raise OutlookError(
+            "No changes supplied: provide at least one of subject, body, "
+            "to_recipients, cc_recipients, bcc_recipients or importance"
+        )
+
+    try:
+        session = get_ms_graph_session(current_user, integration_name, access_token)
+        url = f"{GRAPH_ENDPOINT}/me/messages/{quote(draft_id, safe='')}"
+
+        # Only drafts can be edited; check before patching.
+        check = session.get(url, params={"$select": "id,isDraft,subject"})
+        if not check.ok:
+            handle_graph_error(check)
+        existing = check.json()
+        if existing.get("isDraft") is not True:
+            raise OutlookError("This message is not a draft; only drafts can be edited")
+
+        response = session.patch(url, json=payload)
+        if not response.ok:
+            handle_graph_error(response)
+
+        try:
+            updated = response.json() or {}
+        except ValueError:
+            updated = {}
+
+        return {
+            "message_id": updated.get("id") or existing.get("id") or draft_id,
+            "subject": updated.get("subject", payload.get("subject", existing.get("subject"))),
+            "isDraft": True,
+            "updated_fields": updated_fields,
+        }
+    except requests.RequestException as e:
+        raise OutlookError(f"Network error while updating draft: {str(e)}")
 
 
 def send_draft(current_user: str, message_id: str, access_token: str = None) -> Dict:
