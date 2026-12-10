@@ -46,4 +46,5 @@ FEATURE_FLAGS = {
     "smartMessages" : True,
     "newUi": False,
     "amplifyHelper": False,
+    "aiFormBuilder": False,  # "Build with AI" chat beside the prompt template / assistant / scheduled task forms (new UI)
 }

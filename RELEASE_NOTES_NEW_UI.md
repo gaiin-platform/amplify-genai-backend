@@ -182,6 +182,7 @@ All of these are served to the frontend by `GET /amplifymin/feature_flags` in `a
 |---|---|---|
 | `newUi` | **off** | Gates the whole New UI. Added to `base_feature_flags/feature_flags.py`. |
 | `amplifyHelper` | **off** | Gates the Amplify Helper (a built-in guide assistant). Also a base flag. |
+| `aiFormBuilder` | **off** | Gates the "Build with AI" chat beside the prompt template and assistant forms (scheduled tasks to follow). Base flag; turn on per group in Admin → Feature Flags. Uses normal metered chat calls on the admin ADVANCED model. |
 | `notebook` | not present | **Not** a base flag. The frontend reads it. An admin must create it with **Add Feature** if wanted. |
 | `halloween` | not present | **Not** a base flag. Seasonal theme. Create with **Add Feature** if wanted. |
 
