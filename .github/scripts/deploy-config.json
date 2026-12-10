@@ -55,7 +55,8 @@
   "conditional_replacement_noise": {
     "AWS::Lambda::Permission": "Refers to its function by ARN. CloudFormation cannot confirm the ARN is unchanged until execution, so it reports Conditional on every deploy.",
     "Custom::ParamStorePopulate": "Re-runs on every deploy by design (TriggerHash is ${sls:instanceId}) and refers to its function by ARN.",
-    "Custom::AgentCoreWebSearch": "Re-runs on every deploy by design (TriggerHash is ${sls:instanceId}) and refers to its function by ARN."
+    "Custom::AgentCoreWebSearch": "Re-runs on every deploy by design (TriggerHash is ${sls:instanceId}) and refers to its function by ARN.",
+    "Custom::ApiGatewayTimeout": "Re-runs on every deploy by design (TriggerHash is ${sls:instanceId}) and refers to its function by ARN."
   },
   "var_file_public_keys": [
     "DEP_NAME",
