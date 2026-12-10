@@ -1,27 +1,73 @@
 # Dev deployment pipeline
 
-The workflow `.github/workflows/deploy-dev.yml` replaces the manual `npx sls deploy --stage dev` step. It detects which services changed, creates one CloudFormation change set per changed service, and stops. **It never executes a change set.** A person reviews each change set and executes it from the AWS Console, as before.
+The workflow `.github/workflows/deploy-dev.yml` replaces the manual `npx sls deploy --stage dev` step. It detects which services changed and creates one CloudFormation change set per changed service. Then:
 
-This is a deliberate change from the original assignment, which had the pipeline execute change sets after an approval in GitHub. The team decided that execution stays manual. As a result there is no approval Environment for deployments, no stricter Environment for destructive changes, and no Teams or Slack alert. The warning in the run summary and the review in the Console take their place.
+* A change set that **cannot lose data** is **executed automatically**.
+* A change set that **deletes or replaces something that can hold data** (a table, bucket, database, queue, secret, key, ...) is **held**. Nothing is executed. A person reviews it and executes it from the AWS Console, as before.
+
+Automatic execution is **off by default**. Until the `development` Environment variable `AUTO_EXECUTE_CHANGESETS` is `true`, the pipeline only creates change sets and a person executes every one, exactly as in the first version of this pipeline. See "Execute or hold" and "Turning automatic execution on".
+
+The original assignment had the pipeline execute change sets after an approval in GitHub. This pipeline does not use an approval Environment. The rule above, the warning in the run summary and the review in the Console take its place, and there is no Teams or Slack alert.
 
 ## What happens on each event
 
 | Event | Result |
 |---|---|
-| Push to `dev` | Detect changed services, then create a change set for each one |
+| Push to `dev` | Detect changed services, create a change set for each one, execute the safe ones and hold the rest (when automatic execution is on) |
 | Pull request into `dev` | Detect changed services, then run `sls package` for each one. No change set is created |
 | Pull request from Dependabot or a fork | Detection only. Validation is skipped, because these runs get no Environment secrets |
-| Manual run (`workflow_dispatch`) from `dev` | Create change sets for the services you type in, or `all` |
-| Any run from another branch | A test run. See "Test change sets" below |
-| A manual service changed | The run says so at the top and leaves it out. See "Manual services" below |
+| Manual run (`workflow_dispatch`) from `dev` | Same as a push, for the services you type in, or `all`. `all` includes the manual services, so it never executes automatically |
+| Any run from another branch | A test run. Its change sets are never executed. See "Test change sets" below |
+| A manual service changed | The run says so at the top and leaves it out. Nothing in that run is executed automatically. See "Manual services" below |
 
 The run has three jobs.
 
 1. **Detect changed services.** Runs the script self-tests, then maps changed files to service folders.
-2. **Plan (service).** One job per service. For pushes and manual runs the jobs run one at a time, in dependency order, and the run stops at the first failure. For pull requests they run side by side.
+2. **Plan (service).** One job per service. For pushes and manual runs the jobs run one at a time, in dependency order, and the run stops at the first failure or held change set. They create the change set and then execute it or hold it. For pull requests they run side by side and only package.
 3. **Review summary.** One table with every change set of the run, in the order they should be executed.
 
+## Execute or hold
+
+The decision is made per service from `describe-change-set`:
+
+| Change set | Decision | What the pipeline does |
+|---|---|---|
+| No changes | none | Deletes the empty change set and continues |
+| Could not be created | none | The job fails |
+| Changes, and no red change on a type that can hold data | **execute** | Executes it, waits for `UPDATE_COMPLETE`, continues with the next service |
+| A red change (see "Warning levels") on a type in `stateful_resource_types` | **manual** | Leaves the change set, **fails the job**, and stops the run. Later services show *Not created (blocked by ...)* |
+
+* "Can hold data" means the resource type is listed under `stateful_resource_types` in `.github/scripts/deploy-config.json`: DynamoDB tables, S3 buckets, RDS instances and clusters, SQS queues, SNS topics, Secrets Manager secrets, KMS keys, Cognito user pools, and similar. An unknown type, or a config without the list, counts as data.
+* Red changes on **any other type** do not hold the change set. That includes replaced Lambda layer versions, Lambda functions, IAM policies and API Gateway resources. They are still listed in the summary, in a note.
+* Noise (`conditional_replacement_noise`) and ignored removals (`always_ignored_removals`) never hold a change set either. Replacing a Lambda layer version (`ReplaceAndDelete` in the Console), the `Custom::ParamStorePopulate` conditional replacement and the removal of an API Gateway deployment are all in this group. They appear on nearly every run.
+* A `Modify` that does not replace anything, such as changing a table's throughput, is not a delete and executes automatically.
+* Nothing is executed in a **test run**, or in a run where a **manual service** changed. In both the change sets are left as before.
+
+After the execute step the job waits for the stack. If the stack does not reach `UPDATE_COMPLETE` (for example it rolls back), the job fails, the failed stack events are printed in the log, and the run stops.
+
+## When a change set is held
+
+The job fails on purpose. That stops the services after it, which may depend on it, and keeps the next push comparing against the last **successful** run, so no changed service is skipped.
+
+1. Open the workflow run in the **Actions** tab and read the summary. The caution block names the resources and marks the ones that can hold data.
+2. Confirm the deletion is intended. For tables, buckets, databases and user pools, confirm the data is backed up or no longer needed.
+3. Click the change set link in the table. Review it, then choose **Execute change set**, and wait for `UPDATE_COMPLETE`.
+4. Back on the workflow run, choose **Re-run failed jobs**. The held service now reports no changes, and the services after it run.
+
+If you decide not to deploy, do nothing. The next run for that service replaces the change set.
+
+## Turning automatic execution on
+
+Set the variable `AUTO_EXECUTE_CHANGESETS` on the GitHub Environment `development`:
+
+* `true`: safe change sets are executed, data-bearing ones are held and fail the run.
+* anything else, or unset: no change set is executed and none is held back. The summary says so. This is also the kill switch.
+
+Before turning it on, the AWS role needs the permissions in "Role for `development`" below.
+
 ## How to review and execute a change set
+
+Use this for a held change set, and for every change set while automatic execution is off.
 
 1. Open the workflow run in the **Actions** tab and scroll to the summary.
 2. If the top of the summary says a manual service was left out, deploy that service by hand first. Other services depend on it.
@@ -31,7 +77,7 @@ The run has three jobs.
 6. Review the changes, then choose **Execute change set**.
 7. Wait for the stack to reach `UPDATE_COMPLETE`, then continue with the next numbered row.
 
-Rows without a number need no action. If you decide not to deploy, do nothing. The next run for that service replaces the change set.
+Rows with the status *Executed automatically* need no action. If you decide not to deploy, do nothing. The next run for that service replaces the change set.
 
 Every Lambda function in a service shows as `Modify` on every run. Serverless uploads the code to a new S3 path each time, so CloudFormation sees a change even when the code is identical. For the same reason a true "No changes" result is rare.
 
@@ -39,7 +85,7 @@ Every Lambda function in a service shows as `Modify` on every run. Serverless up
 
 A change is destructive when its action is `Remove`, or when it is a `Modify` with a replacement of `True` or `Conditional`. A replacement deletes the resource and creates a new, empty one.
 
-**Every destructive change is red by default.** That covers tables, buckets, the RDS cluster, queues, topics, secrets, keys and any type added later. Two narrow exceptions exist, both in `.github/scripts/deploy-config.json`:
+**Every destructive change is red by default.** That covers tables, buckets, the RDS cluster, queues, topics, secrets, keys and any type added later. Red decides what the reviewer sees. Whether red also holds the change set is decided separately, by `stateful_resource_types` (see "Execute or hold"). Two narrow exceptions exist, both in `.github/scripts/deploy-config.json`:
 
 | List | Effect | Rule |
 |---|---|---|
@@ -119,6 +165,7 @@ If any of these appear and you do not understand why, do not approve the run.
 | Environment `development-pr` | GitHub repo settings | Used by pull requests. Required reviewers, without self-review |
 | Variable `AWS_IAM_ROLE_ARN` | Each Environment | Role assumed through GitHub OIDC |
 | Variable `AWS_REGION` | Each Environment | `us-east-1` |
+| Variable `AUTO_EXECUTE_CHANGESETS` | `development` only | `true` turns automatic execution on. Leave it unset until the role below is ready |
 | Secret `DEV_VAR_YML_B64` | Each Environment | `base64 < var/dev-var.yml`. The workflow rebuilds the file at runtime and never prints it |
 
 **Role for `development`.** Trusted only by `repo:gaiin-platform/amplify-genai-backend:environment:development`.
@@ -126,9 +173,46 @@ If any of these appear and you do not understand why, do not approve the run.
 * CloudFormation on `amplify-<dep>-*-dev` stacks: describe stacks, resources and templates, validate templates, and create, describe, list and delete change sets
 * S3 on the Serverless deployment buckets: read and write objects, and read the bucket settings that the deployment-bucket plugin compares (encryption, versioning, acceleration, tags, public access block)
 * SSM: read parameters under `/amplify/dev/`
-* **Explicit deny:** `cloudformation:ExecuteChangeSet`, `cloudformation:UpdateStack`, `cloudformation:DeleteStack`
+* **Explicit deny:** `cloudformation:UpdateStack` and `cloudformation:DeleteStack`. Executing a change set does not need either. The old deny on `cloudformation:ExecuteChangeSet` must be **removed**, or automatic execution fails.
+* **For automatic execution**, run `docs/iam/apply-dev-pipeline-role.sh`. It attaches two policies that allow `ExecuteChangeSet` on `amplify-<dep>-*-dev` stacks and the actions CloudFormation needs to create, change and delete the stack's resources. See "Setting up the role for automatic execution".
 
 **Role for `development-pr`.** Read-only: SSM parameters under `/amplify/dev/`. Confirmed sufficient for `sls package` on `amplify-lambda-admin`.
+
+## Setting up the role for automatic execution
+
+CloudFormation acts with the permissions of whoever executes the change set. When a person executes it in the Console, that is the person. When the pipeline executes it, it is the `development` role, so the role needs permission for everything the stacks manage. The two policy files in `docs/iam/` cover that:
+
+| File | Covers |
+|---|---|
+| `dev-pipeline-execute-compute-policy.json` | `ExecuteChangeSet` on `amplify-<dep>-*-dev` stacks, Lambda, IAM roles and policies, API Gateway, EventBridge, log groups, EC2 security groups |
+| `dev-pipeline-execute-data-policy.json` | DynamoDB, S3, SQS, SNS, Secrets Manager, KMS and RDS settings, plus the deny below |
+
+The files use `<ACCOUNT_ID>`, `<REGION>` and `<DEP_NAME>` placeholders, because this repository is public. `apply-dev-pipeline-role.sh` fills them in. Two policies are needed because one managed policy is limited to 6,144 characters.
+
+* **Scope.** Every resource is limited to names starting with `amplify-<DEP_NAME>-` (Secrets Manager: `dev/amplify-<DEP_NAME>-`). The dev account is shared with other projects, so a prefix such as `amplify-` alone would be too wide. The names of the tables, buckets, queues, topics, functions, roles, policies, log groups, rules, layers and secrets in the sixteen dev stacks were checked against these patterns.
+* **No data access.** The DynamoDB and S3 statements are control-plane actions only (create, update, tags, settings). The role cannot read or write table items or objects.
+* **Safety net.** An explicit `Deny` stops the role from deleting tables, buckets, databases, queues, topics, secrets and keys. If the pipeline's own check were ever wrong, the delete fails instead of destroying data. A person executing the held change set in the Console uses their own permissions, which this deny does not touch.
+* **Trade-off.** The role can create IAM roles and policies named `amplify-<DEP_NAME>-*`, which could be used to grant more access than the role itself has. `iam:AttachRolePolicy` is limited to those policies and AWS service-role policies. A CloudFormation service role per stack (`provider.cfnRole` in `serverless.yml`), with this role limited to `iam:PassRole`, would remove the trade-off. It is not set up yet.
+* **Not covered.** `amplify-lambda` is a manual service. Its domain manager plugin needs API Gateway custom domain, ACM and Route 53 access, which these policies do not grant.
+
+**To apply it** (someone with IAM write access to the dev account; AWS CLI v2 and `jq`):
+
+```
+./docs/iam/apply-dev-pipeline-role.sh            # dry run, changes nothing
+./docs/iam/apply-dev-pipeline-role.sh --apply    # creates the policies, attaches them, edits the deny, then checks the result
+```
+
+The script is safe to run again. It creates or updates the two managed policies, attaches them to `amplify-backend-dev-changesets`, removes only `cloudformation:ExecuteChangeSet` from that role's explicit deny (`UpdateStack` and `DeleteStack` stay denied, and the old policy is saved to a backup file), and then checks the result with the IAM policy simulator. It does not turn automatic execution on. Override the defaults with `ROLE=`, `DEP_NAME=` (default `v6`), `AWS_REGION=` and `INLINE_POLICY=`.
+
+Then:
+
+1. Run the workflow by hand from `dev` for one low-risk service, with `AUTO_EXECUTE_CHANGESETS` still unset. Confirm it creates a change set and leaves it.
+2. Turn automatic execution on: `gh variable set AUTO_EXECUTE_CHANGESETS --env development --body true`. Run the same service again and confirm the stack reaches `UPDATE_COMPLETE`.
+3. Watch the first runs. For any `AccessDenied` in the stack events, find the denied action in CloudTrail (event name, `errorCode: AccessDenied`, user identity `GitHubActions-deploy-dev-...`) and add it to the matching statement.
+
+To turn it off again: `gh variable delete AUTO_EXECUTE_CHANGESETS --env development`.
+
+Also check that the role has no permissions boundary and that no organization SCP denies `cloudformation:ExecuteChangeSet`. The script prints a note for a boundary, and its final check shows an SCP block.
 
 ## How secrets are protected
 
@@ -170,7 +254,11 @@ python3 .github/scripts/analyze_changeset.py analyze \
 
 | Topic | Decision | Reason |
 |---|---|---|
-| Execution | Manual, in the Console | Team decision. The role is denied `ExecuteChangeSet` |
+| Execution | Automatic unless a red change touches a type that can hold data. Off until `AUTO_EXECUTE_CHANGESETS` is `true` | Removes the manual step for safe changes and keeps a person in the loop for anything that can lose data |
+| Which deletes hold a change set | A denylist, `stateful_resource_types`. Unknown types hold it | One place to edit. A missing list holds everything, so a broken config cannot switch the check off |
+| Held change set | The job fails | Stops dependent services, and keeps the diff base at the last successful run so nothing is skipped. Resume with *Re-run failed jobs* |
+| Test and manual-service runs | Never execute | A test change set is built from a branch, and manual services are deployed by hand first |
+| Role deny | `Deny` on deleting data stores | A second line of defence, independent of the analysis |
 | Forcing a change set | Pass `--param="changeset=<name>"` | Works whatever `CHANGE_SET_BOOLEAN` is in the var file |
 | Change set name | `gha-<run id>-<attempt>-<sha7>`, or `gha-test-...` outside `dev` | Unique per run and rerun, traceable to a run, and test change sets are obvious |
 | Stack name | Read from `.serverless/serverless-state.json` after `sls deploy` | Written by the same run that created the change set, so it cannot disagree with it |
@@ -187,6 +275,8 @@ python3 .github/scripts/analyze_changeset.py analyze \
 ## Known limits
 
 * `amplify-lambda` is deployed by hand. See "Manual services". Pull requests that change it are not validated by this pipeline.
+* Automatic execution cannot be undone by the pipeline. A rollback of the stack fails the job and stops the run.
+* A change set with no data-bearing deletes can still change behaviour (a changed Lambda, a removed API route). With automatic execution it lands on `dev` as soon as it merges.
 * Only `amplify-lambda-admin` has been run through the pipeline on the dev account so far. The first run of each other service may show a missing permission. A failed run changes nothing in AWS.
 * The deployment-bucket plugin reads bucket settings on every run for three services. Whether the role's bucket permissions cover those reads is confirmed on the first run of each.
 * If a service needs a new export or SSM parameter from another service in the same push, its change set fails until the upstream change set is executed. Execute the upstream one, then rerun the workflow.

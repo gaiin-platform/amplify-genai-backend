@@ -1,0 +1,110 @@
+{
+  "ChangeSetName": "gha-2002-1-eeeeeee",
+  "ChangeSetId": "arn:aws:cloudformation:us-east-1:123456789012:changeSet/gha-2002-1-eeeeeee/9f8e7d6c-aaaa-bbbb-cccc-ddddeeeeffff",
+  "StackId": "arn:aws:cloudformation:us-east-1:123456789012:stack/amplify-demo-lambda-dev/0a1b2c3d-1111-2222-3333-444455556666",
+  "StackName": "amplify-demo-lambda-dev",
+  "Parameters": [],
+  "CreationTime": "2026-11-23T16:00:00.000000+00:00",
+  "ExecutionStatus": "AVAILABLE",
+  "Status": "CREATE_COMPLETE",
+  "NotificationARNs": [],
+  "RollbackConfiguration": {},
+  "Capabilities": [
+    "CAPABILITY_IAM",
+    "CAPABILITY_NAMED_IAM"
+  ],
+  "Tags": [
+    {
+      "Key": "STAGE",
+      "Value": "dev"
+    }
+  ],
+  "IncludeNestedStacks": false,
+  "Changes": [
+    {
+      "Type": "Resource",
+      "ResourceChange": {
+        "Action": "Modify",
+        "LogicalResourceId": "AccountsUnderscoregetLambdaFunction",
+        "ResourceType": "AWS::Lambda::Function",
+        "Scope": [
+          "Properties"
+        ],
+        "Replacement": "False"
+      }
+    },
+    {
+      "Type": "Resource",
+      "ResourceChange": {
+        "Action": "Modify",
+        "LogicalResourceId": "AccountsUnderscoresaveLambdaFunction",
+        "ResourceType": "AWS::Lambda::Function",
+        "Scope": [
+          "Properties"
+        ],
+        "Replacement": "False"
+      }
+    },
+    {
+      "Type": "Resource",
+      "ResourceChange": {
+        "Action": "Modify",
+        "LogicalResourceId": "MarkitdownLambdaLayer",
+        "ResourceType": "AWS::Lambda::LayerVersion",
+        "Scope": [
+          "Properties"
+        ],
+        "Replacement": "True",
+        "PolicyAction": "ReplaceAndDelete"
+      }
+    },
+    {
+      "Type": "Resource",
+      "ResourceChange": {
+        "Action": "Modify",
+        "LogicalResourceId": "PythonRequirementsLambdaLayer",
+        "ResourceType": "AWS::Lambda::LayerVersion",
+        "Scope": [
+          "Properties"
+        ],
+        "Replacement": "True",
+        "PolicyAction": "ReplaceAndDelete"
+      }
+    },
+    {
+      "Type": "Resource",
+      "ResourceChange": {
+        "Action": "Modify",
+        "LogicalResourceId": "ParamStoreAutoPopulate",
+        "ResourceType": "Custom::ParamStorePopulate",
+        "Scope": [
+          "Properties"
+        ],
+        "Replacement": "Conditional"
+      }
+    },
+    {
+      "Type": "Resource",
+      "ResourceChange": {
+        "Action": "Add",
+        "LogicalResourceId": "ApiGatewayDeployment1796250999999",
+        "ResourceType": "AWS::ApiGateway::Deployment",
+        "Scope": [
+          "Properties"
+        ]
+      }
+    },
+    {
+      "Type": "Resource",
+      "ResourceChange": {
+        "Action": "Remove",
+        "LogicalResourceId": "ApiGatewayDeployment1796250253793",
+        "ResourceType": "AWS::ApiGateway::Deployment",
+        "Scope": [
+          "Properties"
+        ],
+        "PolicyAction": "Delete"
+      }
+    }
+  ]
+}

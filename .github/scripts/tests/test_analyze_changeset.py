@@ -443,5 +443,217 @@ class CommandLine(unittest.TestCase):
             self.assertIn("`amplify-lambda` | | Not created", out)
 
 
+def executed(result, status="complete", detail=""):
+    result["execution"] = {"status": status, "detail": detail}
+    return result
+
+
+def analyzed(name, service="x", **kwargs):
+    return ac.analyze(sample(name), service, RULES, **kwargs)
+
+
+class Decision(unittest.TestCase):
+    """Execute automatically, or hold for a person."""
+
+    def test_only_ignored_removal_executes(self):
+        self.assertEqual(analyzed("normal.json")["decision"], "execute")
+
+    def test_stateless_removals_execute_and_are_still_listed(self):
+        result = analyzed("stateless-remove.json")
+        self.assertEqual(result["decision"], "execute")
+        self.assertEqual(red_ids(result), {"LegacySyncLambdaFunction", "LegacyPolicy"})
+        self.assertEqual(result["data_risk"], [])
+
+    def test_in_place_modify_of_tables_and_buckets_executes(self):
+        result = analyzed("stateful-modify-in-place.json")
+        self.assertEqual(result["decision"], "execute")
+        self.assertEqual(result["destructive"], [])
+
+    def test_removing_a_table_is_held_but_the_lambda_removal_is_not_the_reason(self):
+        result = analyzed("remove.json")
+        self.assertEqual(result["decision"], "manual")
+        self.assertEqual([row["logical_id"] for row in result["data_risk"]], ["AdminConfigurationsTable"])
+        self.assertEqual(len(result["destructive"]), 2)
+
+    def test_true_and_conditional_replacements_of_data_are_held(self):
+        result = analyzed("replacement.json")
+        self.assertEqual(result["decision"], "manual")
+        self.assertEqual(
+            {row["logical_id"] for row in result["data_risk"]},
+            {"AdminConfigurationsTable", "AdminUploadsBucket"},
+        )
+
+    def test_every_data_store_in_the_mixed_sample_is_held(self):
+        result = analyzed("stateful-conditional.json")
+        self.assertEqual(result["decision"], "manual")
+        self.assertEqual(
+            {row["logical_id"] for row in result["data_risk"]},
+            {"RagPostgresDbCluster", "DocumentIndexQueue", "AdminSecret", "AlertsTopic"},
+        )
+
+    def test_unknown_resource_type_is_held(self):
+        self.assertEqual(analyzed("unknown-type-remove.json")["decision"], "manual")
+
+    def test_without_a_stateful_list_every_red_change_is_held(self):
+        rules = dict(RULES, stateful=None)
+        self.assertEqual(ac.analyze(sample("stateless-remove.json"), "x", rules)["decision"], "manual")
+
+    def test_no_changes_and_failure_have_nothing_to_execute(self):
+        self.assertEqual(analyzed("no-change.json")["decision"], "none")
+        self.assertEqual(analyzed("failed.json")["decision"], "none")
+
+
+class LayerReplaceRun(unittest.TestCase):
+    """The run from the console screenshots: replaced layers, a noisy custom resource, a removed deployment.
+
+    None of it holds data, so it must not hold the change set back.
+    """
+
+    def setUp(self):
+        self.result = analyzed("lambda-layer-replace.json", "amplify-lambda", auto_execute=True)
+
+    def test_it_executes_automatically(self):
+        self.assertEqual(self.result["decision"], "execute")
+        self.assertEqual(self.result["data_risk"], [])
+
+    def test_each_screenshot_row_lands_where_expected(self):
+        self.assertEqual(red_ids(self.result), {"MarkitdownLambdaLayer", "PythonRequirementsLambdaLayer"})
+        self.assertEqual([row["logical_id"] for row in self.result["demoted"]], ["ParamStoreAutoPopulate"])
+        self.assertEqual(
+            [row["logical_id"] for row in self.result["ignored_destructive"]], ["ApiGatewayDeployment1796250253793"]
+        )
+
+    def test_summary_says_nothing_holds_data(self):
+        text = ac.render_summary(self.result)
+        self.assertIn("[!NOTE]", text)
+        self.assertNotIn("[!CAUTION]", text)
+        self.assertIn("executed automatically", text)
+
+    def test_with_auto_execute_off_the_old_warning_is_unchanged(self):
+        text = ac.render_summary(analyzed("lambda-layer-replace.json"))
+        self.assertIn("[!CAUTION]", text)
+        self.assertIn("This run did not execute the change set", text)
+
+
+class AutoExecuteWording(unittest.TestCase):
+    def test_held_change_set_says_so_when_auto_execute_is_on(self):
+        text = ac.render_summary(analyzed("remove.json", auto_execute=True))
+        self.assertIn("HELD FOR MANUAL REVIEW", text)
+        self.assertIn("`AdminConfigurationsTable` (AWS::DynamoDB::Table): Remove **(can hold data)**", text)
+        self.assertIn("Re-run failed jobs", text)
+
+    def test_test_change_sets_are_never_auto_executed(self):
+        result = analyzed("normal.json", auto_execute=True, source_ref="refs/heads/x", is_test=True)
+        self.assertFalse(result["auto_execute"])
+        self.assertNotIn("executed automatically", ac.render_summary(result))
+
+
+class StatefulConfig(unittest.TestCase):
+    def test_shipped_config_lists_the_data_stores(self):
+        for resource_type in ("AWS::DynamoDB::Table", "AWS::S3::Bucket", "AWS::RDS::DBInstance", "AWS::RDS::DBCluster"):
+            self.assertIn(resource_type, RULES["stateful"])
+
+    def test_nothing_that_is_ignored_or_noise_is_also_stateful(self):
+        self.assertFalse((set(RULES["ignored_removals"]) | set(RULES["noise"])) & set(RULES["stateful"]))
+
+    def test_lambda_layers_and_functions_are_not_stateful(self):
+        for resource_type in ("AWS::Lambda::LayerVersion", "AWS::Lambda::Function", "AWS::IAM::ManagedPolicy"):
+            self.assertNotIn(resource_type, RULES["stateful"])
+
+    def test_wildcards_are_rejected_in_the_stateful_list(self):
+        with self.assertRaises(ValueError):
+            ConfigValidation.load(self, {"stateful_resource_types": ["AWS::DynamoDB::*"]})
+
+    def test_missing_list_fails_closed(self):
+        self.assertIsNone(ConfigValidation.load(self, {})["stateful"])
+
+
+class OverviewOutcomes(unittest.TestCase):
+    def overview(self, order, results):
+        return ac.render_overview(order, results)
+
+    def test_all_executed(self):
+        results = {
+            "a": executed(analyzed("normal.json", "a", auto_execute=True)),
+            "b": executed(analyzed("lambda-layer-replace.json", "b", auto_execute=True)),
+        }
+        text = self.overview(["a", "b"], results)
+        self.assertIn("All change sets with changes were executed automatically", text)
+        self.assertNotIn("[!CAUTION]", text)
+        self.assertIn("[!NOTE]", text)
+        self.assertIn("`MarkitdownLambdaLayer` (AWS::Lambda::LayerVersion): Replace (True)", text)
+
+    def test_held_service_blocks_the_ones_after_it(self):
+        results = {
+            "a": executed(analyzed("normal.json", "a", auto_execute=True)),
+            "b": analyzed("remove.json", "b", auto_execute=True),
+        }
+        text = self.overview(["a", "b", "c", "d"], results)
+        self.assertIn("Executed automatically", text)
+        self.assertIn("**Held for manual review**", text)
+        self.assertIn("| | `c` | | Not created (blocked by `b`)", text)
+        self.assertIn("| | `d` | | Not created (blocked by `b`)", text)
+        self.assertIn("Re-run failed jobs", text)
+        self.assertIn("**(can hold data)**", text)
+
+    def test_failed_execution_blocks_the_rest(self):
+        results = {"a": executed(analyzed("normal.json", "a", auto_execute=True), "failed", "UPDATE_ROLLBACK_COMPLETE")}
+        text = self.overview(["a", "b"], results)
+        self.assertIn("Execution failed: UPDATE\\_ROLLBACK\\_COMPLETE", text)
+        self.assertIn("Not created (blocked by `a`)", text)
+
+    def test_auto_execute_off_looks_like_before(self):
+        results = {"a": analyzed("remove.json", "a")}
+        text = self.overview(["a", "b"], results)
+        self.assertIn("This run did not execute any change set", text)
+        self.assertIn("| | `b` | | Not created (job failed or did not run)", text)
+        self.assertNotIn("Held for manual review", text)
+
+
+class MarkExecuted(unittest.TestCase):
+    def call(self, argv):
+        return CommandLine.call(self, argv)
+
+    def prepare(self, tmp):
+        result_path = os.path.join(tmp, "x.result.json")
+        self.call([
+            "analyze", "--changeset", os.path.join(SAMPLES, "normal.json"), "--service", "x",
+            "--auto-execute", "on", "--result-out", result_path,
+        ])
+        return result_path
+
+    def test_analyze_records_the_decision(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(self.prepare(tmp)) as handle:
+                result = json.load(handle)
+        self.assertEqual((result["decision"], result["auto_execute"], result["execution"]), ("execute", True, None))
+
+    def test_records_status_and_appends_a_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result_path = self.prepare(tmp)
+            summary_path = os.path.join(tmp, "summary.md")
+            code, _, _ = self.call([
+                "mark-executed", "--result", result_path, "--status", "complete", "--summary-out", summary_path,
+            ])
+            self.assertEqual(code, 0)
+            with open(result_path) as handle:
+                self.assertEqual(json.load(handle)["execution"]["status"], "complete")
+            with open(summary_path) as handle:
+                self.assertIn("**Executed**", handle.read())
+
+    def test_failure_is_shown_as_a_warning(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result_path = self.prepare(tmp)
+            summary_path = os.path.join(tmp, "summary.md")
+            self.call([
+                "mark-executed", "--result", result_path, "--status", "failed",
+                "--detail", "UPDATE_ROLLBACK_COMPLETE", "--summary-out", summary_path,
+            ])
+            with open(summary_path) as handle:
+                text = handle.read()
+            self.assertIn("[!WARNING]", text)
+            self.assertIn("ROLLBACK", text)
+
+
 if __name__ == "__main__":
     unittest.main()

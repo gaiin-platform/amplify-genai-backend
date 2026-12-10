@@ -8,9 +8,10 @@ and tested against saved JSON files (see tests/samples/):
         --changeset .github/scripts/tests/samples/remove.json --service amplify-lambda-admin
 
 Commands:
-  analyze   One change set -> Markdown for the job summary plus a small result JSON.
-  overview  All result JSON files of a run -> one table in execution order.
-  stale     list-change-sets JSON -> names of older pipeline change sets to delete.
+  analyze        One change set -> Markdown for the job summary plus a small result JSON.
+  mark-executed  Record in that result JSON whether the change set was executed.
+  overview       All result JSON files of a run -> one table in execution order.
+  stale          list-change-sets JSON -> names of older pipeline change sets to delete.
 
 Warning levels. A resource change is "destructive" when
   * Action is "Remove", or
@@ -26,6 +27,18 @@ deploy-config.json applies:
   * always_ignored_removals: resource types whose Remove is expected on every
     deploy (AWS::ApiGateway::Deployment).
 Both lists need exact type names. Wildcards are rejected.
+
+Decision. On top of the warning levels, every analysis ends in one decision that the
+workflow acts on:
+  none     No changes, or the change set could not be created. Nothing to execute.
+  execute  Changes exist and no RED change touches a data-bearing type. The workflow
+           may execute the change set without a person.
+  manual   A RED change touches a type under "stateful_resource_types" in
+           deploy-config.json (tables, buckets, databases, ...), or a type that is
+           unknown. A person reviews and executes it.
+Red changes on any other type (a Lambda layer version, a Lambda, an IAM policy, ...)
+are still listed, but they do not hold the change set back. Noise and ignored
+changes never do. With no stateful list in the config, every red change holds it.
 """
 
 from __future__ import annotations
@@ -49,11 +62,16 @@ def load_rules(config_path: str = DEFAULT_CONFIG) -> dict:
     """Read the two exception lists and refuse anything that is not an exact type name."""
     with open(config_path, encoding="utf-8") as handle:
         config = json.load(handle)
+    stateful = config.get("stateful_resource_types") or None
     rules = {
         "noise": dict(config.get("conditional_replacement_noise", {})),
         "ignored_removals": dict(config.get("always_ignored_removals", {})),
+        # None (missing or empty) means "unknown": every red change holds the change set.
+        "stateful": list(stateful) if stateful else None,
     }
     for name, types in rules.items():
+        if types is None:
+            continue
         for resource_type in types:
             if "*" in resource_type or "?" in resource_type or "::" not in resource_type:
                 raise ValueError(
@@ -61,6 +79,17 @@ def load_rules(config_path: str = DEFAULT_CONFIG) -> dict:
                     "Use exact resource type names, never wildcards."
                 )
     return rules
+
+
+def holds_data(resource_type: str, rules: dict) -> bool:
+    """True when deleting or replacing this resource type can lose data.
+
+    Fails closed: an unknown type, or a config without a stateful list, counts as data.
+    """
+    stateful = rules.get("stateful")
+    if stateful is None or resource_type in ("", "Unknown"):
+        return True
+    return resource_type in stateful
 
 
 def classify(change: dict, rules: dict) -> str | None:
@@ -121,8 +150,14 @@ def analyze(
     is_test: bool = False,
     stack_updated: str | None = None,
     commits: list[dict] | None = None,
+    auto_execute: bool = False,
 ) -> dict:
-    """Reduce a describe-change-set response to what a reviewer needs."""
+    """Reduce a describe-change-set response to what a reviewer needs.
+
+    `auto_execute` says whether the workflow will execute eligible change sets. It only
+    changes the wording and the result's `auto_execute` field. A test change set is
+    never executed, whatever the caller says.
+    """
     status = changeset.get("Status", "UNKNOWN")
     reason = changeset.get("StatusReason") or ""
     changes = [
@@ -140,7 +175,7 @@ def analyze(
         outcome = "failed"
 
     counts = {"Add": 0, "Modify": 0, "Remove": 0, "Other": 0}
-    rows, destructive, demoted, ignored = [], [], [], []
+    rows, destructive, demoted, ignored, data_risk = [], [], [], [], []
     for change in changes:
         action = change.get("Action", "Unknown")
         counts[action if action in counts else "Other"] += 1
@@ -152,14 +187,23 @@ def analyze(
             "logical_id": change.get("LogicalResourceId", "Unknown"),
             "level": level or "normal",
             "destructive": level == "red",
+            "data_risk": False,
         }
         if level == "red":
             destructive.append(row)
+            if holds_data(row["resource_type"], rules):
+                row["data_risk"] = True
+                data_risk.append(row)
         elif level == "noise":
             demoted.append(row)
         elif level == "ignored":
             ignored.append(row)
         rows.append(row)
+
+    if outcome == "changes":
+        decision = "manual" if data_risk else "execute"
+    else:
+        decision = "none"
 
     commits = commits or []
     return {
@@ -177,12 +221,17 @@ def analyze(
         "counts": counts,
         "total_changes": len(rows),
         "destructive": destructive,
+        "data_risk": data_risk,
         "demoted": demoted,
         "ignored_destructive": ignored,
         "changes": rows,
         "stack_last_updated": stack_updated,
         "commits_since_update": commits[:MAX_COMMITS_SHOWN],
         "commits_since_update_total": len(commits),
+        "decision": decision,
+        "auto_execute": bool(auto_execute) and not is_test,
+        # Filled in by `mark-executed`: {"status": "complete" | "failed", "detail": str}
+        "execution": None,
     }
 
 
@@ -235,11 +284,28 @@ def render_summary(result: dict) -> str:
         return "\n".join(lines)
 
     destructive = result["destructive"]
-    if destructive:
+    auto = result.get("auto_execute", False)
+    held = result.get("decision") == "manual"
+    if destructive and (held or not auto):
         lines += [
             "> [!CAUTION]",
             f"> **{len(destructive)} resource(s) will be DELETED or REPLACED if this change set is executed.**",
             "> A replacement deletes the resource and creates a new, empty one. Check for data loss before executing.",
+        ]
+        if held and auto:
+            lines.append(
+                f"> **HELD FOR MANUAL REVIEW:** {len(result['data_risk'])} of them can hold data (marked below)."
+            )
+        lines += [
+            f"> - {_describe(row)}" + (" **(can hold data)**" if row.get("data_risk") else "")
+            for row in destructive
+        ]
+        lines.append("")
+    elif destructive:
+        lines += [
+            "> [!NOTE]",
+            f"> {len(destructive)} resource(s) will be deleted or replaced. None of them hold data, "
+            "so this change set does not need manual review.",
         ]
         lines += [f"> - {_describe(row)}" for row in destructive]
         lines.append("")
@@ -278,10 +344,24 @@ def render_summary(result: dict) -> str:
         ]
 
     lines += _render_commits(result)
-    lines += [
-        "This run did not execute the change set. Review it, then execute it from the AWS Console.",
-        "",
-    ]
+    if held and auto:
+        lines += [
+            "**Held for manual review. This run did not execute the change set.** Review it and execute it from "
+            "the AWS Console, then use *Re-run failed jobs* on this workflow run to continue with the "
+            "remaining services.",
+            "",
+        ]
+    elif auto:
+        lines += [
+            "No resource that holds data is deleted or replaced. This change set is executed automatically "
+            "in the next step.",
+            "",
+        ]
+    else:
+        lines += [
+            "This run did not execute the change set. Review it, then execute it from the AWS Console.",
+            "",
+        ]
     return "\n".join(lines)
 
 
@@ -315,6 +395,22 @@ def _render_commits(result: dict) -> list[str]:
     return lines
 
 
+def _overview_status(result: dict | None) -> tuple[str, bool]:
+    """(status text, stops the chain) for one service row. Empty text when nothing is automatic."""
+    if result is None:
+        return ("", False)
+    if result["outcome"] != "changes" or not result.get("auto_execute"):
+        return ("", False)
+    execution = result.get("execution")
+    if execution and execution.get("status") == "complete":
+        return ("Executed automatically", False)
+    if execution:
+        return (f"Execution failed: {_cell(execution.get('detail', ''))}", True)
+    if result.get("decision") == "manual":
+        return ("**Held for manual review**", True)
+    return ("Not executed (job stopped before execution)", True)
+
+
 def render_overview(order: list[str], results: dict[str, dict]) -> str:
     """One table for the whole run, in the order the change sets should be executed."""
     lines = ["## Change sets created by this run", ""]
@@ -322,7 +418,11 @@ def render_overview(order: list[str], results: dict[str, dict]) -> str:
     if tests:
         lines += _test_banner(tests[0].get("source_ref"))
 
-    flagged = [results[name] for name in order if name in results and results[name]["destructive"]]
+    def held(result: dict) -> bool:
+        # With auto-execute off nothing is held back: every red row is shown, as before.
+        return bool(result["destructive"]) and (result.get("decision") == "manual" or not result.get("auto_execute"))
+
+    flagged = [results[name] for name in order if name in results and held(results[name])]
     if flagged:
         total = sum(len(result["destructive"]) for result in flagged)
         lines += [
@@ -330,26 +430,52 @@ def render_overview(order: list[str], results: dict[str, dict]) -> str:
             f"> **{total} resource(s) across {len(flagged)} service(s) will be DELETED or REPLACED.**",
         ]
         for result in flagged:
+            lines += [
+                f"> - `{result['service']}`: {_describe(row)}" + (" **(can hold data)**" if row.get("data_risk") else "")
+                for row in result["destructive"]
+            ]
+        lines.append("")
+
+    auto_deletes = [
+        results[name]
+        for name in order
+        if name in results
+        and results[name]["destructive"]
+        and not held(results[name])
+        and (results[name].get("execution") or {}).get("status") == "complete"
+    ]
+    if auto_deletes:
+        lines += ["> [!NOTE]", "> Executed automatically with deletes or replacements of resources that hold no data:"]
+        for result in auto_deletes:
             lines += [f"> - `{result['service']}`: {_describe(row)}" for row in result["destructive"]]
         lines.append("")
 
     lines += [
-        "| # | Service | Stack | Change set | Add | Modify | Remove | Deletes or replacements | Known noise |",
-        "|---|---|---|---|---|---|---|---|---|",
+        "| # | Service | Stack | Change set | Add | Modify | Remove | Deletes or replacements | Known noise | Status |",
+        "|---|---|---|---|---|---|---|---|---|---|",
     ]
     step = 0
     pending = 0
+    executed = 0
+    held_count = 0
+    blocker = None
     for name in order:
         result = results.get(name)
+        status, blocks = _overview_status(result)
+        if status.startswith("**Held"):
+            held_count += 1
+        if status == "Executed automatically":
+            executed += 1
         if result is None:
             pending += 1
-            lines.append(f"| | `{name}` | | Not created (job failed or did not run) | | | | | |")
+            why = f"blocked by `{blocker}`" if blocker else "job failed or did not run"
+            lines.append(f"| | `{name}` | | Not created ({why}) | | | | | | |")
         elif result["outcome"] == "no_changes":
-            lines.append(f"| | `{name}` | `{result['stack_name']}` | No changes | 0 | 0 | 0 | | |")
+            lines.append(f"| | `{name}` | `{result['stack_name']}` | No changes | 0 | 0 | 0 | | | |")
         elif result["outcome"] == "failed":
             pending += 1
             lines.append(
-                f"| | `{name}` | `{result['stack_name']}` | Failed: {_cell(result['aws_status_reason'])} | | | | | |"
+                f"| | `{name}` | `{result['stack_name']}` | Failed: {_cell(result['aws_status_reason'])} | | | | | | |"
             )
         else:
             step += 1
@@ -360,12 +486,24 @@ def render_overview(order: list[str], results: dict[str, dict]) -> str:
             warn = f"**{len(result['destructive'])}**" if result["destructive"] else "0"
             lines.append(
                 f"| {step} | `{name}` | `{result['stack_name']}` | {name_cell} | "
-                f"{counts['Add']} | {counts['Modify']} | {counts['Remove']} | {warn} | {len(result.get('demoted') or [])} |"
+                f"{counts['Add']} | {counts['Modify']} | {counts['Remove']} | {warn} | {len(result.get('demoted') or [])} "
+                f"| {status} |"
             )
+        if blocks and blocker is None:
+            blocker = name
     lines.append("")
 
     if step and tests:
         lines += ["These are test change sets. Do not execute them.", ""]
+    elif held_count:
+        lines += [
+            "**Held for manual review.** Open each held change set above, review it and choose "
+            "*Execute change set* in the AWS Console. Then use *Re-run failed jobs* on this workflow run: "
+            "the held services will report no changes and the services after them will run.",
+            "",
+        ]
+    elif step and executed == step:
+        lines += ["**All change sets with changes were executed automatically.**", ""]
     elif step:
         lines += [
             "**This run did not execute any change set.** To deploy, open each link, review the changes and choose "
@@ -418,6 +556,16 @@ def main(argv: list[str] | None = None) -> int:
     one.add_argument("--commits-file", help="git log output: sha, date, author, subject separated by tabs")
     one.add_argument("--summary-out", help="append Markdown here (default: stdout)")
     one.add_argument("--result-out", help="write the result JSON here")
+    one.add_argument(
+        "--auto-execute", choices=("on", "off"), default="off",
+        help="whether the workflow will execute eligible change sets (changes the wording only)",
+    )
+
+    done = commands.add_parser("mark-executed", help="record the outcome of executing a change set")
+    done.add_argument("--result", required=True, help="<service>.result.json written by analyze")
+    done.add_argument("--status", required=True, choices=("complete", "failed"))
+    done.add_argument("--detail", default="", help="short reason, shown in the overview")
+    done.add_argument("--summary-out", help="append a line to this Markdown file (default: stdout)")
 
     many = commands.add_parser("overview", help="summarize all results of a run")
     many.add_argument("--results-dir", required=True, help="folder with <service>.result.json files")
@@ -446,6 +594,7 @@ def main(argv: list[str] | None = None) -> int:
             is_test=args.test,
             stack_updated=args.stack_updated,
             commits=commits,
+            auto_execute=args.auto_execute == "on",
         )
         if args.result_out:
             _write(args.result_out, json.dumps(result, indent=2) + "\n")
@@ -457,6 +606,19 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 1
+        return 0
+
+    if args.command == "mark-executed":
+        with open(args.result, encoding="utf-8") as handle:
+            result = json.load(handle)
+        result["execution"] = {"status": args.status, "detail": args.detail}
+        _write(args.result, json.dumps(result, indent=2) + "\n")
+        name = f"`{result['change_set_name']}` on `{result['stack_name']}`"
+        if args.status == "complete":
+            text = f"**Executed** {name}. The stack update completed.\n"
+        else:
+            text = f"> [!WARNING]\n> Executing {name} failed: {_cell(args.detail) or 'see the job log'}\n"
+        _write(args.summary_out, text + "\n", append=True)
         return 0
 
     if args.command == "stale":
