@@ -49,14 +49,17 @@ class Rules(unittest.TestCase):
     def test_listed_type_with_conditional_is_demoted(self):
         self.assertEqual(self.level("Modify", "AWS::Lambda::Permission", "Conditional"), "noise")
         self.assertEqual(self.level("Modify", "Custom::ParamStorePopulate", "Conditional"), "noise")
+        self.assertEqual(self.level("Modify", "Custom::ApiGatewayTimeout", "Conditional"), "noise")
 
     def test_listed_type_with_replacement_true_stays_red(self):
         self.assertEqual(self.level("Modify", "AWS::Lambda::Permission", "True"), "red")
         self.assertEqual(self.level("Modify", "Custom::ParamStorePopulate", "True"), "red")
+        self.assertEqual(self.level("Modify", "Custom::ApiGatewayTimeout", "True"), "red")
 
     def test_remove_is_never_demoted(self):
         self.assertEqual(self.level("Remove", "AWS::Lambda::Permission"), "red")
         self.assertEqual(self.level("Remove", "Custom::ParamStorePopulate"), "red")
+        self.assertEqual(self.level("Remove", "Custom::ApiGatewayTimeout"), "red")
 
     def test_unlisted_types_stay_red_on_conditional(self):
         for resource_type in (
@@ -73,8 +76,7 @@ class Rules(unittest.TestCase):
             self.assertEqual(self.level("Modify", resource_type, "Conditional"), "red", resource_type)
 
     def test_unlisted_custom_resource_stays_red(self):
-        # Custom::ApiGatewayTimeout exists in the repo but is not on the list.
-        self.assertEqual(self.level("Modify", "Custom::ApiGatewayTimeout", "Conditional"), "red")
+        # A custom resource nobody has looked at yet is red until it is added to the list on purpose.
         self.assertEqual(self.level("Modify", "Custom::SomethingNew", "Conditional"), "red")
 
     def test_in_place_changes_and_adds_are_not_destructive(self):

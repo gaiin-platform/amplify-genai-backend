@@ -94,7 +94,7 @@ A change is destructive when its action is `Remove`, or when it is a `Modify` wi
 
 A `Remove` or a replacement of `True` is never demoted, even for a listed type. Both lists need exact type names. The scripts reject wildcards such as `Custom::*`.
 
-The noise list holds `AWS::Lambda::Permission` and two custom resources. They refer to a Lambda function by its ARN. Because every function is a `Modify` on every run, CloudFormation cannot confirm the ARN stays the same until execution, and reports `Conditional`. The ARN only changes if the function is renamed.
+The noise list holds `AWS::Lambda::Permission` and three custom resources (`Custom::ParamStorePopulate`, `Custom::AgentCoreWebSearch` and `Custom::ApiGatewayTimeout`). They refer to a Lambda function by its ARN. Because every function is a `Modify` on every run, CloudFormation cannot confirm the ARN stays the same until execution, and reports `Conditional`. The ARN only changes if the function is renamed.
 
 When something is red:
 
