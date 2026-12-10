@@ -11,7 +11,9 @@ import boto3
 from decimal import Decimal
 
 from enum import Enum
+from functools import lru_cache
 
+from service.config_loading import admin_gate, batch_get_items, run_parallel
 from service.documentation_url import update_documentation_url
 from service.supported_models import update_supported_models, get_supported_models
 try:
@@ -50,6 +52,8 @@ admin_table = dynamodb.Table(os.environ["AMPLIFY_ADMIN_DYNAMODB_TABLE"])
 # Setup AWS SNS client for critical error notifications
 sns_client = boto3.client("sns")
 sts_client = boto3.client("sts")
+# Shared by the parallel config load (boto3 clients are thread-safe; creating them from several threads is not)
+ssm_read_client = boto3.client("ssm")
 
 def get_sns_topic_arn(topic_name: str) -> str:
     """
@@ -93,6 +97,9 @@ class AdminConfigTypes(Enum):
     SYSTEM_PROMPTS = "systemPrompts"
     DEPLOYMENT_FEATURES = "deploymentFeatures"
     DOCUMENT_RETENTION = "documentRetention"
+    # Slow-load response keys, not stored rows: the live parts of CRITICAL_ERRORS and WEB_SEARCH_CONFIG
+    CRITICAL_ERRORS_STATUS = "criticalErrorsStatus"   # -> subscription_status
+    WEB_SEARCH_KEY = "webSearchKey"                   # -> {isEnabled, maskedKey}
 
 
 # Map config_type to the corresponding secret name in Secrets Manager
@@ -941,10 +948,14 @@ def update_integrations_config(config_type, transformed_data):
         return {"success": False, "message": f"Error updating {config_type}: {str(e)}"}
 
 
+@lru_cache(maxsize=None)
+def _secrets_client(region_name):
+    """One Secrets Manager client per region for the life of the container (building a session per call is slow)."""
+    return boto3.session.Session().client(service_name="secretsmanager", region_name=region_name)
+
+
 def get_secret(secret_name, region_name):
-    # Create a Secrets Manager client
-    session = boto3.session.Session()
-    client = session.client(service_name="secretsmanager", region_name=region_name)
+    client = _secrets_client(region_name)
 
     try:
         get_secret_value_response = client.get_secret_value(SecretId=secret_name)
@@ -1021,8 +1032,123 @@ def update_pptx_data(pptx_type, update_data):
         return {"success": False, "message": f"Error updating {pptx_type}: {str(e)}"}
 
 
+def _stored_config(config_type):
+    """The saved value of one admin config row, or None when it was never saved."""
+    item = admin_table.get_item(Key={"config_id": config_type.value}).get("Item")
+    return item["data"] if item else None
+
+
+def _critical_errors_status(row):
+    """Live SNS subscription status for the saved critical-errors config (`row` is the stored value or None).
+    Second-pass look-up: the fast load returns the saved row untouched."""
+    row = row or {"isActive": False, "email": ""}
+    status = None
+    logger.info("🔍 Checking critical errors config - isActive: %s, email: %s", 
+               row.get("isActive"), row.get("email"))
+
+    if row.get("isActive") and row.get("email"):
+        try:
+            topic_arn = os.environ.get("CRITICAL_ERRORS_SNS_TOPIC_ARN")
+            logger.info("📧 Topic ARN from env: %s", topic_arn[:50] + "..." if topic_arn else "NOT SET")
+
+            if topic_arn:
+                logger.info("✅ Checking SNS subscription for %s against topic %s", 
+                           row["email"], topic_arn[-20:])
+                status = sns_status = get_sns_subscription_status(row["email"], topic_arn)
+                logger.info("📊 SNS subscription status for %s: %s - %s", 
+                           row["email"], 
+                           sns_status.get("status"), 
+                           sns_status.get("message"))
+            else:
+                logger.error("❌ CRITICAL_ERRORS_SNS_TOPIC_ARN environment variable not set! Cannot check subscription status.")
+                logger.error("💡 This should be set in serverless.yml as: CRITICAL_ERRORS_SNS_TOPIC_ARN: !Ref CriticalErrorsNotificationTopic")
+                status = {
+                    "status": "error",
+                    "message": "SNS topic ARN not configured - check Lambda environment variables"
+                }
+        except Exception as e:
+            logger.error("⚠️ Exception while checking SNS status: %s", str(e), exc_info=True)
+            status = {
+                "status": "error",
+                "message": f"Error checking subscription: {str(e)}"
+            }
+    else:
+        # Not active or no email configured
+        logger.info("ℹ️ Critical errors not active or no email - isActive: %s, email: %s",
+                   row.get("isActive"), row.get("email"))
+        status = {
+            "status": "not_subscribed",
+            "message": "Critical error notifications not enabled"
+        }
+    return status
+
+
+def _web_search_key_status(row):
+    """Live SSM check of the web search API key for the saved web-search config (`row` is the stored value or None):
+    {"isEnabled", "maskedKey"}, or {} when no provider is configured. Second-pass look-up, like the status above."""
+    result = {}
+    provider = row and row.get("provider")
+    if provider:
+        # AgentCore "user_token" mode is authorized by the caller's
+        # own token, so it has no stored secret - it's enabled by
+        # virtue of having a gateway URL configured.
+        auth_mode = row.get("bedrockAgentCoreAuthMode")
+        agentcore_keyless = (
+            provider == "bedrock_agentcore"
+            and bool(row.get("bedrockAgentCoreGatewayUrl"))
+            and (auth_mode == "user_token"
+                 or (not auth_mode and not row.get("bedrockAgentCoreTokenUrl")))
+        )
+        try:
+            param_name = build_web_search_parameter_name(provider)
+            ssm_response = ssm_read_client.get_parameter(Name=param_name, WithDecryption=True)
+            api_key = ssm_response["Parameter"]["Value"]
+            result["isEnabled"] = True
+            result["maskedKey"] = mask_api_key(api_key)
+        except ClientError as e:
+            if e.response['Error']['Code'] == 'ParameterNotFound':
+                # No stored secret. Keyless AgentCore is still enabled;
+                # any other provider really is unconfigured.
+                result["maskedKey"] = None
+                result["isEnabled"] = True if agentcore_keyless else False
+            else:
+                logger.error("Error getting web search API key: %s", str(e))
+                result["isEnabled"] = False
+                result["maskedKey"] = None
+    return result
+
+
+def _load_table_config(config_type, item):
+    """The frontend-ready value of one admin config row (`item` is the stored row, or None when it does not exist yet),
+    including the live look-ups (SNS subscription, SSM key) some configs need."""
+    new_data = None
+    if item is not None:
+        new_data = item["data"]
+        if config_type == AdminConfigTypes.INTEGRATIONS:
+            storage_data = item.get("data", {})
+            provider_settings = item.get("provider_settings", {})
+            # Transform back to frontend format
+            new_data = reverse_transform_integrations_data(storage_data, provider_settings)
+        elif config_type == AdminConfigTypes.FEATURE_FLAGS:
+            # Check if any base feature flags are missing and add them
+            missing_base_flags = check_and_update_missing_base_flags(
+                new_data
+            )
+            if missing_base_flags:
+                new_data.update(missing_base_flags)
+                logger.info(
+                    "Added missing base feature flags: %s", list(missing_base_flags.keys())
+                )
+        elif config_type == AdminConfigTypes.RATE_LIMIT:
+            new_data = _normalize_rate_limit_config(new_data)
+    else:
+        # Configuration does not exist, initialize it
+        new_data = initialize_config(config_type)
+    return new_data
+
+
 @required_env_vars({
-    "AMPLIFY_ADMIN_DYNAMODB_TABLE": [DynamoDBOperation.GET_ITEM, DynamoDBOperation.PUT_ITEM],
+    "AMPLIFY_ADMIN_DYNAMODB_TABLE": [DynamoDBOperation.GET_ITEM, DynamoDBOperation.BATCH_GET_ITEM, DynamoDBOperation.PUT_ITEM],
     "S3_CONSOLIDATION_BUCKET_NAME": [S3Operation.LIST_BUCKET],
     "S3_CONVERSION_OUTPUT_BUCKET_NAME": [S3Operation.LIST_BUCKET], #Marked for deletion
     "APP_ARN_NAME": [SecretsManagerOperation.GET_SECRET_VALUE],
@@ -1031,9 +1157,6 @@ def update_pptx_data(pptx_type, update_data):
 })
 @validated(op="read")
 def get_configs(event, context, current_user, name, data):
-    if not authorized_admin(current_user):
-        return {"success": False, "message": "User is not an authorized admin"}
-
     query_params = event.get("queryStringParameters", {})
     lazy_load = int(query_params.get("lazy_load", "0"))
 
@@ -1063,145 +1186,74 @@ def get_configs(event, context, current_user, name, data):
             AdminConfigTypes.DOCUMENT_RETENTION,
         ]
 
-        for config_type in dynamo_config_types:
-            try:
-                # Attempt to retrieve the configuration from DynamoDB
-                config_item = admin_table.get_item(Key={"config_id": config_type.value})
-                new_data = None
-                if "Item" in config_item:
-                    new_data = config_item["Item"]["data"]
-                    if config_type == AdminConfigTypes.INTEGRATIONS:
-                        storage_data = config_item["Item"].get("data", {})
-                        provider_settings = config_item["Item"].get("provider_settings", {})
-                        # Transform back to frontend format
-                        new_data = reverse_transform_integrations_data(storage_data, provider_settings)
-                    elif config_type == AdminConfigTypes.FEATURE_FLAGS:
-                        # Check if any base feature flags are missing and add them
-                        missing_base_flags = check_and_update_missing_base_flags(
-                            new_data
-                        )
-                        if missing_base_flags:
-                            new_data.update(missing_base_flags)
-                            logger.info(
-                                "Added missing base feature flags: %s", list(missing_base_flags.keys())
-                            )
-                    elif config_type == AdminConfigTypes.RATE_LIMIT:
-                        new_data = _normalize_rate_limit_config(new_data)
-                    elif config_type == AdminConfigTypes.CRITICAL_ERRORS:
-                        # Check real-time SNS subscription status
-                        logger.info("🔍 Checking critical errors config - isActive: %s, email: %s", 
-                                   new_data.get("isActive"), new_data.get("email"))
-                        
-                        if new_data.get("isActive") and new_data.get("email"):
-                            try:
-                                topic_arn = os.environ.get("CRITICAL_ERRORS_SNS_TOPIC_ARN")
-                                logger.info("📧 Topic ARN from env: %s", topic_arn[:50] + "..." if topic_arn else "NOT SET")
-                                
-                                if topic_arn:
-                                    logger.info("✅ Checking SNS subscription for %s against topic %s", 
-                                               new_data["email"], topic_arn[-20:])
-                                    sns_status = get_sns_subscription_status(new_data["email"], topic_arn)
-                                    new_data["subscription_status"] = sns_status
-                                    logger.info("📊 SNS subscription status for %s: %s - %s", 
-                                               new_data["email"], 
-                                               sns_status.get("status"), 
-                                               sns_status.get("message"))
-                                else:
-                                    logger.error("❌ CRITICAL_ERRORS_SNS_TOPIC_ARN environment variable not set! Cannot check subscription status.")
-                                    logger.error("💡 This should be set in serverless.yml as: CRITICAL_ERRORS_SNS_TOPIC_ARN: !Ref CriticalErrorsNotificationTopic")
-                                    new_data["subscription_status"] = {
-                                        "status": "error",
-                                        "message": "SNS topic ARN not configured - check Lambda environment variables"
-                                    }
-                            except Exception as e:
-                                logger.error("⚠️ Exception while checking SNS status: %s", str(e), exc_info=True)
-                                new_data["subscription_status"] = {
-                                    "status": "error",
-                                    "message": f"Error checking subscription: {str(e)}"
-                                }
-                        else:
-                            # Not active or no email configured
-                            logger.info("ℹ️ Critical errors not active or no email - isActive: %s, email: %s",
-                                       new_data.get("isActive"), new_data.get("email"))
-                            new_data["subscription_status"] = {
-                                "status": "not_subscribed",
-                                "message": "Critical error notifications not enabled"
-                            }
-                    elif config_type == AdminConfigTypes.WEB_SEARCH_CONFIG:
-                        # Enrich web search config with masked API key from SSM
-                        provider = new_data and new_data.get("provider")
-                        if provider:
-                            # AgentCore "user_token" mode is authorized by the caller's
-                            # own token, so it has no stored secret - it's enabled by
-                            # virtue of having a gateway URL configured.
-                            auth_mode = new_data.get("bedrockAgentCoreAuthMode")
-                            agentcore_keyless = (
-                                provider == "bedrock_agentcore"
-                                and bool(new_data.get("bedrockAgentCoreGatewayUrl"))
-                                and (auth_mode == "user_token"
-                                     or (not auth_mode and not new_data.get("bedrockAgentCoreTokenUrl")))
-                            )
-                            try:
-                                ssm_client = boto3.client("ssm")
-                                param_name = build_web_search_parameter_name(provider)
-                                ssm_response = ssm_client.get_parameter(Name=param_name, WithDecryption=True)
-                                api_key = ssm_response["Parameter"]["Value"]
-                                new_data["isEnabled"] = True
-                                new_data["maskedKey"] = mask_api_key(api_key)
-                            except ClientError as e:
-                                if e.response['Error']['Code'] == 'ParameterNotFound':
-                                    # No stored secret. Keyless AgentCore is still enabled;
-                                    # any other provider really is unconfigured.
-                                    new_data["maskedKey"] = None
-                                    new_data["isEnabled"] = True if agentcore_keyless else False
-                                else:
-                                    logger.error("Error getting web search API key: %s", str(e))
-                                    new_data["isEnabled"] = False
-                                    new_data["maskedKey"] = None
-                else:
-                    # Configuration does not exist, initialize it
-                    new_data = initialize_config(config_type)
-                configurations[config_type.value] = new_data
-
-            except Exception as e:
-                logger.error("Error retrieving or initializing %s: %s", config_type.value, str(e))
+        # One round trip reads every row; the rows that need a live look-up (SNS, SSM) then load side by side.
+        stored = batch_get_items(dynamodb, admin_table.name, "config_id", [t.value for t in dynamo_config_types])
+        # The admins row was just read, so the common case needs no extra lookup; anything else gets the full check.
+        admins_row = stored.get(AdminConfigTypes.ADMINS.value)
+        if not (admins_row and current_user in admins_row.get("data", [])) and not authorized_admin(current_user):
+            return {"success": False, "message": "User is not an authorized admin"}
+        loaded = run_parallel({
+            config_type: (lambda ct=config_type: _load_table_config(ct, stored.get(ct.value)))
+            for config_type in dynamo_config_types
+        }, "admin configs (fast load)")
+        for config_type, (new_data, error) in loaded.items():
+            if error:
+                logger.error("Error retrieving or initializing %s: %s", config_type.value, str(error))
                 return {
                     "success": False,
-                    "message": f"Error retrieving or initializing {config_type.value}: {str(e)}",
+                    "message": f"Error retrieving or initializing {config_type.value}: {str(error)}",
                 }
+            configurations[config_type.value] = new_data
 
     else:
         logger.info("Loading remaining configs only")
 
         region_name = os.environ.get("AWS_REGION", "us-east-1")
-        # secrets manager info
-        for config_type, secret_name in secret_name_map.items():
-            try:
-                secret_value = get_secret(secret_name, region_name)
-                configurations[config_type.value] = secret_value
-            except ClientError as e:
-                logger.error("Error retrieving %s: %s", config_type.value, str(e))
-        # dyanmo table rows
         token = data["access_token"]
 
-        supported_models_result = get_supported_models(token)
-        configurations[AdminConfigTypes.AVAILABLE_MODELS.value] = (
-            supported_models_result["data"]
-            if supported_models_result.get("success")
-            else None
-        )
+        # The admin check runs side by side with the reads (its first database call is slow on a fresh container), but a
+        # secret is only read once the check has passed. The three service calls carry the caller's own token and are
+        # authorized by those services themselves.
+        # NOT LOADED FOR NOW: OPENAI_ENDPOINTS (secret) and OPS (service call). The new admin panel never reads either;
+        # only the classic AdminUI does (its Ops and OpenAI Endpoints tabs come up empty). Re-enable by restoring the
+        # two commented lines below plus OPS in the results loop.
+        loaded_secrets = {config_type: name for config_type, name in secret_name_map.items()
+                          if config_type != AdminConfigTypes.OPENAI_ENDPOINTS}
+        check_task, gated, is_admin = admin_gate(lambda: authorized_admin(current_user))
+        tasks = {"authorized_admin": check_task}
+        tasks.update({config_type: gated(lambda name=secret_name: get_secret(name, region_name))
+                      for config_type, secret_name in loaded_secrets.items()})
+        tasks[AdminConfigTypes.AVAILABLE_MODELS] = lambda: get_supported_models(token)
+        tasks[AdminConfigTypes.AST_ADMIN_GROUPS] = lambda: get_all_ast_admin_groups(token)
+        # tasks[AdminConfigTypes.OPS] = lambda: get_all_op(token)
+        # Live look-ups (SNS, SSM) for two tabs; kept out of the fast load. Each reads its own saved row.
+        tasks[AdminConfigTypes.CRITICAL_ERRORS_STATUS] = gated(lambda: _critical_errors_status(_stored_config(AdminConfigTypes.CRITICAL_ERRORS)))
+        tasks[AdminConfigTypes.WEB_SEARCH_KEY] = gated(lambda: _web_search_key_status(_stored_config(AdminConfigTypes.WEB_SEARCH_CONFIG)))
+        _secrets_client(region_name)   # build the shared client once, before the threads use it
+        results = run_parallel(tasks, "admin configs (slow load)")
+        if not is_admin():
+            return {"success": False, "message": "User is not an authorized admin"}
 
-        ast_admin_groups_result = get_all_ast_admin_groups(token)
-        configurations[AdminConfigTypes.AST_ADMIN_GROUPS.value] = (
-            ast_admin_groups_result["data"]
-            if ast_admin_groups_result.get("success")
-            else None
-        )
+        for config_type in loaded_secrets:
+            secret_value, error = results[config_type]
+            if error:
+                logger.error("Error retrieving %s: %s", config_type.value, str(error))
+                continue
+            configurations[config_type.value] = secret_value
 
-        ops_result = get_all_op(token)
-        configurations[AdminConfigTypes.OPS.value] = (
-            ops_result["data"] if ops_result.get("success") else None
-        )
+        for config_type in (AdminConfigTypes.CRITICAL_ERRORS_STATUS, AdminConfigTypes.WEB_SEARCH_KEY):
+            value, error = results[config_type]
+            if error:
+                logger.error("Error retrieving %s: %s", config_type.value, str(error))
+            configurations[config_type.value] = None if error else value
+
+        for config_type in (AdminConfigTypes.AVAILABLE_MODELS, AdminConfigTypes.AST_ADMIN_GROUPS):  # , AdminConfigTypes.OPS
+            result, error = results[config_type]
+            if error:
+                logger.error("Error retrieving %s: %s", config_type.value, str(error))
+            configurations[config_type.value] = (
+                result["data"] if not error and result.get("success") else None
+            )
 
     return {"success": True, "data": configurations}
 
