@@ -292,8 +292,12 @@ jobs:
           role-session-name: GitHubActions-deploy-dev-${{ github.run_id }}
 
       # ---- service-specific prep ----
-      # amplify-lambda is under manual_services today, so this step does not run yet
-      # and has not been tried in CI. It is kept for when the service joins the pipeline.
+      # Every service deploys with the one command below. Two need something first. Both run
+      # for pull requests too, because `sls package` needs the same files.
+      #
+      # amplify-lambda: by hand this is `cd markitdown && ./markitdown.sh && cd ..`.
+      # The step has not been tried in CI before the service joined the pipeline, so the
+      # first run of this service is the test.
       - name: Prep amplify-lambda (markitdown layer)
         if: matrix.service == 'amplify-lambda'
         working-directory: amplify-lambda/markitdown
@@ -303,6 +307,18 @@ jobs:
           # creates belong to root, so run it as root and hand the result back.
           sudo ./markitdown.sh
           sudo chown -R "$(id -u):$(id -g)" .
+
+      # amplify-lambda-js: by hand this is `nvm use 22`. The setup-node step above installs
+      # Node 22 for every job. This check keeps that true if the version there is ever changed.
+      - name: Check Node 22 (amplify-lambda-js)
+        if: matrix.service == 'amplify-lambda-js'
+        run: |
+          set -euo pipefail
+          node --version
+          if ! node --version | grep -q '^v22\.'; then
+            echo "::error::amplify-lambda-js needs Node 22 (runtime nodejs22.x). Check the setup-node step."
+            exit 1
+          fi
 
       # ---- pull requests: validate only ----
       - name: Package (pull request validation)
@@ -333,12 +349,15 @@ jobs:
           #     whatever CHANGE_SET_BOOLEAN says in the var file.
           # --param="pruneAutomatic=false" switches off the prune plugin, which would delete
           #     old layer versions outside the change set. Manual deploys still prune.
+          # --param="domainWrites=false" stops the domain manager plugin (amplify-lambda) from
+          #     creating the custom domain or writing to Route 53. Manual deploys still do.
           # --force skips the "artifacts unchanged" shortcut. Without it the plugin can
           #     ask for a change set from a template that was never uploaded.
           # --conceal keeps API key values out of the log.
           npx --no-install sls deploy --stage "$STAGE" --force --conceal \
             --param="changeset=${CS}" \
-            --param="pruneAutomatic=false"
+            --param="pruneAutomatic=false" \
+            --param="domainWrites=false"
 
           # The state file is written by the run that created the change set, so the
           # stack name always matches it. It also holds resolved secrets: read the two

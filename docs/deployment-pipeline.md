@@ -114,16 +114,33 @@ Change sets created by people are never touched.
 
 ## Manual services
 
-Services under `manual_services` in `deploy-config.json` are still deployed by hand. The pipeline never packages them or creates a change set for them. When one of them is part of a run, the detect summary and a run annotation say so, and tell the reviewer to deploy it first.
+Services under `manual_services` in `deploy-config.json` are deployed by hand. The pipeline never packages them or creates a change set for them. When one of them is part of a run, the detect summary and a run annotation say so, and tell the reviewer to deploy it first.
 
-`amplify-lambda` is the only one today. Its domain manager plugin reads the custom domain from API Gateway before every deploy and re-sends the base path mapping after it, and the pipeline role has no API Gateway access. To bring it into the pipeline:
+**There are none today.** Every backend service goes through the pipeline, including `amplify-lambda`. The mechanism stays for the day a service cannot be automated, and a test fails if the list is not empty, so adding one is a deliberate change.
 
-1. Give the `development` role API Gateway `GET` on the custom domain and its base path mappings, and `PATCH` on its base path mapping.
-2. Make `autoDomain` and `createRoute53Record` in `amplify-lambda/serverless.yml` CI-switchable, the same way `prune.automatic` is in `amplify-assistants`, so the pipeline never creates a domain or writes to Route 53.
-3. Remove the entry from `manual_services`.
-4. Run it once from a test branch. Its extra `markitdown.sh` build step has not been tried in CI.
+### amplify-lambda
 
-The plugin cannot simply be disabled in CI. Its three outputs (`DomainName`, `DistributionDomainName`, `HostedZoneId`) are part of the template, so a change set built without it would remove them, and output changes do not appear in the list of resource changes.
+`amplify-lambda` has two plugins that act outside the change set, and both are switched off in CI with a parameter that `sls deploy` is given by the workflow. A manual deploy from a laptop does not pass them, so it behaves as before.
+
+| Plugin | CI parameter | What it changes in `amplify-lambda/serverless.yml` |
+|---|---|---|
+| `serverless-prune-plugin` | `pruneAutomatic=false` | `prune.automatic` is read from the parameter, so old layer versions are not deleted before anyone has executed the change set |
+| `serverless-domain-manager` | `domainWrites=false` | `autoDomain` and `createRoute53Record` are read from the parameter, so the pipeline never creates the API domain or writes to Route 53 |
+
+The domain manager still runs in CI. Before the deploy it reads the custom domain from API Gateway, and after it re-sends the base path mapping, because the plugin adds three outputs (`DomainName`, `DistributionDomainName`, `HostedZoneId`) to the template. Without it a change set would remove them, and output changes do not appear in the list of resource changes. The role therefore needs API Gateway `GET` on the domain and its base path mappings and `PATCH` on its base path mappings. That is `docs/iam/dev-pipeline-domain-manager-policy.json`, which `apply-dev-pipeline-role.sh` creates with the domain name read from `/amplify/dev/CUSTOM_API_DOMAIN`. A `POST` is deliberately not allowed: if the mapping is missing, the run fails instead of creating one.
+
+The `amplify-lambda` job also runs `markitdown.sh`, which builds a layer in Docker. It had not been run in CI before `amplify-lambda` joined the pipeline, so the first run of this service is its test. Run it with `AUTO_EXECUTE_CHANGESETS` unset.
+
+## Steps before `sls deploy`
+
+Every service deploys with one command, `npx --no-install sls deploy --stage dev`, run from the service folder. Two services need something first. The workflow does it, for pull requests and for deploys:
+
+| Service | By hand | In the workflow |
+|---|---|---|
+| `amplify-lambda` | `cd markitdown && ./markitdown.sh && cd ..` | Step "Prep amplify-lambda (markitdown layer)" runs `markitdown.sh` in `amplify-lambda/markitdown` with `sudo`, because it builds in Docker, then hands the files back to the runner user |
+| `amplify-lambda-js` | `nvm use 22` | Node 22 is installed for every job by `setup-node`. Step "Check Node 22 (amplify-lambda-js)" fails the job if it is not Node 22 |
+
+`npx --no-install` is used throughout, so `sls` is always the version pinned in `package-lock.json` (`osls` 3.79). A change to `markitdown.sh` is a change to `amplify-lambda`, so it selects that service.
 
 ## Change detection rules
 
@@ -174,26 +191,27 @@ If any of these appear and you do not understand why, do not approve the run.
 * S3 on the Serverless deployment buckets: read and write objects, and read the bucket settings that the deployment-bucket plugin compares (encryption, versioning, acceleration, tags, public access block)
 * SSM: read parameters under `/amplify/dev/`
 * **Explicit deny:** `cloudformation:UpdateStack` and `cloudformation:DeleteStack`. Executing a change set does not need either. The old deny on `cloudformation:ExecuteChangeSet` must be **removed**, or automatic execution fails.
-* **For automatic execution**, run `docs/iam/apply-dev-pipeline-role.sh`. It attaches two policies that allow `ExecuteChangeSet` on `amplify-<dep>-*-dev` stacks and the actions CloudFormation needs to create, change and delete the stack's resources. See "Setting up the role for automatic execution".
+* **For automatic execution**, run `docs/iam/apply-dev-pipeline-role.sh`. It attaches three policies that allow `ExecuteChangeSet` on `amplify-<dep>-*-dev` stacks, the actions CloudFormation needs to create, change and delete the stacks' resources, and the API Gateway custom domain access that `amplify-lambda` needs. See "Setting up the role for automatic execution".
 
 **Role for `development-pr`.** Read-only: SSM parameters under `/amplify/dev/`. Confirmed sufficient for `sls package` on `amplify-lambda-admin`.
 
 ## Setting up the role for automatic execution
 
-CloudFormation acts with the permissions of whoever executes the change set. When a person executes it in the Console, that is the person. When the pipeline executes it, it is the `development` role, so the role needs permission for everything the stacks manage. The two policy files in `docs/iam/` cover that:
+CloudFormation acts with the permissions of whoever executes the change set. When a person executes it in the Console, that is the person. When the pipeline executes it, it is the `development` role, so the role needs permission for everything the stacks manage. The three policy files in `docs/iam/` cover that:
 
 | File | Covers |
 |---|---|
 | `dev-pipeline-execute-compute-policy.json` | `ExecuteChangeSet` on `amplify-<dep>-*-dev` stacks, Lambda, IAM roles and policies, API Gateway, EventBridge, log groups, EC2 security groups |
+| `dev-pipeline-domain-manager-policy.json` | `apigateway:GET` on the API custom domain and its base path mappings, `PATCH` on its base path mappings. Needed by `amplify-lambda`'s domain manager plugin |
 | `dev-pipeline-execute-data-policy.json` | DynamoDB, S3, SQS, SNS, Secrets Manager, KMS and RDS settings, plus the deny below |
 
-The files use `<ACCOUNT_ID>`, `<REGION>` and `<DEP_NAME>` placeholders, because this repository is public. `apply-dev-pipeline-role.sh` fills them in. Two policies are needed because one managed policy is limited to 6,144 characters.
+The files use `<ACCOUNT_ID>`, `<REGION>`, `<DEP_NAME>` and `<DOMAIN_NAME>` placeholders, because this repository is public. `apply-dev-pipeline-role.sh` fills them in. The compute and data policies are separate because one managed policy is limited to 6,144 characters.
 
 * **Scope.** Every resource is limited to names starting with `amplify-<DEP_NAME>-` (Secrets Manager: `dev/amplify-<DEP_NAME>-`). The dev account is shared with other projects, so a prefix such as `amplify-` alone would be too wide. The names of the tables, buckets, queues, topics, functions, roles, policies, log groups, rules, layers and secrets in the sixteen dev stacks were checked against these patterns.
 * **No data access.** The DynamoDB and S3 statements are control-plane actions only (create, update, tags, settings). The role cannot read or write table items or objects.
 * **Safety net.** An explicit `Deny` stops the role from deleting tables, buckets, databases, queues, topics, secrets and keys. If the pipeline's own check were ever wrong, the delete fails instead of destroying data. A person executing the held change set in the Console uses their own permissions, which this deny does not touch.
 * **Trade-off.** The role can create IAM roles and policies named `amplify-<DEP_NAME>-*`, which could be used to grant more access than the role itself has. `iam:AttachRolePolicy` is limited to those policies and AWS service-role policies. A CloudFormation service role per stack (`provider.cfnRole` in `serverless.yml`), with this role limited to `iam:PassRole`, would remove the trade-off. It is not set up yet.
-* **Not covered.** `amplify-lambda` is a manual service. Its domain manager plugin needs API Gateway custom domain, ACM and Route 53 access, which these policies do not grant.
+* **Not covered.** Route 53 and creating the API domain. The pipeline never does either (`domainWrites=false`), so those stay manual.
 
 **To apply it** (someone with IAM write access to the dev account; AWS CLI v2 and `jq`):
 
@@ -202,7 +220,7 @@ The files use `<ACCOUNT_ID>`, `<REGION>` and `<DEP_NAME>` placeholders, because 
 ./docs/iam/apply-dev-pipeline-role.sh --apply    # creates the policies, attaches them, edits the deny, then checks the result
 ```
 
-The script is safe to run again. It creates or updates the two managed policies, attaches them to `amplify-backend-dev-changesets`, removes only `cloudformation:ExecuteChangeSet` from that role's explicit deny (`UpdateStack` and `DeleteStack` stay denied, and the old policy is saved to a backup file), and then checks the result with the IAM policy simulator. It does not turn automatic execution on. Override the defaults with `ROLE=`, `DEP_NAME=` (default `v6`), `AWS_REGION=` and `INLINE_POLICY=`.
+The script is safe to run again. It creates or updates the three managed policies, attaches them to `amplify-backend-dev-changesets`, removes only `cloudformation:ExecuteChangeSet` from that role's explicit deny (`UpdateStack` and `DeleteStack` stay denied, and the old policy is saved to a backup file), and then checks the result with the IAM policy simulator. It does not turn automatic execution on. Override the defaults with `ROLE=`, `DEP_NAME=` (default `v6`), `DOMAIN_NAME=` (default: read from SSM), `AWS_REGION=` and `INLINE_POLICY=`. If your role cannot run the IAM policy simulator, the final check is skipped with a note and the changes are still applied.
 
 Then:
 
@@ -231,8 +249,8 @@ The changesets plugin only replaces the stack update. Everything else in `sls de
 |---|---|---|---|
 | Artifact upload (Serverless itself) | All | Uploads code and template to the deployment bucket and removes deployment folders older than the last five | Runs. It is how the change set gets its template |
 | `serverless-deployment-bucket` | `chat-billing`, `embedding`, `object-access` | Creates the deployment bucket if it is missing and corrects its settings if they differ from the config | Runs. Read-only when the bucket already matches |
-| `serverless-prune-plugin` | `amplify-lambda`, `amplify-assistants`, `embedding` (the others list the plugin without enabling it) | After the deploy command, deletes old Lambda layer versions, before anyone has executed the change set | **Switched off in CI** for `amplify-assistants` and `embedding` with `--param="pruneAutomatic=false"`. Manual deploys still prune |
-| `serverless-domain-manager` | `amplify-lambda` | Before: creates the custom domain if missing, upserts the Route 53 record, and adds three exported outputs to the template. After: creates or re-sends the base path mapping | **Never runs in the pipeline**, because `amplify-lambda` is a manual service |
+| `serverless-prune-plugin` | `amplify-lambda`, `amplify-assistants`, `embedding` (the others list the plugin without enabling it) | After the deploy command, deletes old Lambda layer versions, before anyone has executed the change set | **Switched off in CI** for `amplify-lambda`, `amplify-assistants` and `embedding` with `--param="pruneAutomatic=false"`. Manual deploys still prune |
+| `serverless-domain-manager` | `amplify-lambda` | Before: creates the custom domain if missing, upserts the Route 53 record, and adds three exported outputs to the template. After: creates or re-sends the base path mapping | **Partly.** Creating the domain and writing to Route 53 are switched off in CI with `--param="domainWrites=false"`. Reading the domain and re-sending the base path mapping still run, and need the domain manager policy |
 | Custom resources (`Custom::ParamStorePopulate` and others) | Most services | Run only when a change set is executed | Not run by the pipeline |
 
 ## Testing the scripts offline
@@ -257,7 +275,7 @@ python3 .github/scripts/analyze_changeset.py analyze \
 | Execution | Automatic unless a red change touches a type that can hold data. Off until `AUTO_EXECUTE_CHANGESETS` is `true` | Removes the manual step for safe changes and keeps a person in the loop for anything that can lose data |
 | Which deletes hold a change set | A denylist, `stateful_resource_types`. Unknown types hold it | One place to edit. A missing list holds everything, so a broken config cannot switch the check off |
 | Held change set | The job fails | Stops dependent services, and keeps the diff base at the last successful run so nothing is skipped. Resume with *Re-run failed jobs* |
-| Test and manual-service runs | Never execute | A test change set is built from a branch, and manual services are deployed by hand first |
+| Test and manual-service runs | Never execute | A test change set is built from a branch, and a manual service is deployed by hand first |
 | Role deny | `Deny` on deleting data stores | A second line of defence, independent of the analysis |
 | Forcing a change set | Pass `--param="changeset=<name>"` | Works whatever `CHANGE_SET_BOOLEAN` is in the var file |
 | Change set name | `gha-<run id>-<attempt>-<sha7>`, or `gha-test-...` outside `dev` | Unique per run and rerun, traceable to a run, and test change sets are obvious |
@@ -269,12 +287,13 @@ python3 .github/scripts/analyze_changeset.py analyze \
 | Undeployed commits | Listed from the stack's `LastUpdatedTime` | The pipeline has no record of what was executed, and CloudFormation does |
 | Var file | Environment secret, base64 encoded | Simplest option that keeps the file out of the repo. Secrets Manager is the alternative if rotation or audit is needed |
 | Ordering | One service at a time for change sets, in the order of `services` | Mirrors `serverless-compose.yml` and stops dependents when a base service fails |
-| Manual services | Left out of every run, with a notice when they are involved | The pipeline should not fail on every run for a service the role cannot deploy |
+| Manual services | Supported, none today. Left out of a run with a notice when one is involved | A service the role cannot deploy should not fail every run. All services are in the pipeline now |
 | Action versions | Third-party actions are pinned to a commit SHA | The repository is public |
 
 ## Known limits
 
-* `amplify-lambda` is deployed by hand. See "Manual services". Pull requests that change it are not validated by this pipeline.
+* The first run of `amplify-lambda` is the first time its `markitdown.sh` layer build and its Docker-based Python requirements run in CI. Run it with `AUTO_EXECUTE_CHANGESETS` unset and look at the change set before turning automatic execution on.
+* `amplify-lambda` is the first service in the order, and every other service depends on it. If it is held or fails, nothing after it runs.
 * Automatic execution cannot be undone by the pipeline. A rollback of the stack fails the job and stops the run.
 * A change set with no data-bearing deletes can still change behaviour (a changed Lambda, a removed API route). With automatic execution it lands on `dev` as soon as it merges.
 * Only `amplify-lambda-admin` has been run through the pipeline on the dev account so far. The first run of each other service may show a missing permission. A failed run changes nothing in AWS.

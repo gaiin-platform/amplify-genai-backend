@@ -130,36 +130,47 @@ class ManualInput(unittest.TestCase):
 
 
 class ManualServices(unittest.TestCase):
-    """amplify-lambda is deployed by hand until the pipeline role can reach API Gateway."""
+    """The mechanism for a service that is deployed by hand. No service uses it today.
 
-    def test_amplify_lambda_is_manual_and_still_first_in_the_order(self):
-        self.assertIn("amplify-lambda", CONFIG["manual_services"])
+    These tests use their own config, so they keep working when manual_services is empty.
+    """
+
+    MANUAL = dict(CONFIG, manual_services={"amplify-lambda": "Deployed by hand in this test."})
+
+    def test_every_service_is_part_of_the_pipeline(self):
+        # Every backend service goes through the pipeline. If a service really has to be
+        # deployed by hand again, add it to manual_services and change this test on purpose.
+        self.assertEqual(CONFIG["manual_services"], {})
+        self.assertEqual(ds.split_manual(ALL, CONFIG), (ALL, {}))
+
+    def test_amplify_lambda_is_planned_and_first_in_the_order(self):
         self.assertEqual(ALL[0], "amplify-lambda")
+        planned, manual = ds.split_manual(select("amplify-lambda/x.py", "embedding/y.py"), CONFIG)
+        self.assertEqual((planned, manual), (["amplify-lambda", "embedding"], {}))
 
     def test_a_changed_manual_service_is_reported_and_not_planned(self):
-        planned, manual = ds.split_manual(select("amplify-lambda/x.py", "embedding/y.py"), CONFIG)
+        planned, manual = ds.split_manual(select("amplify-lambda/x.py", "embedding/y.py"), self.MANUAL)
         self.assertEqual(planned, ["embedding"])
         self.assertEqual(list(manual), ["amplify-lambda"])
         self.assertTrue(manual["amplify-lambda"])
 
     def test_shared_path_plans_everything_except_manual_services(self):
-        planned, manual = ds.split_manual(select("package.json"), CONFIG)
+        planned, manual = ds.split_manual(select("package.json"), self.MANUAL)
         self.assertEqual(planned, [name for name in ALL if name != "amplify-lambda"])
         self.assertEqual(list(manual), ["amplify-lambda"])
 
     def test_nothing_manual_when_it_did_not_change(self):
-        planned, manual = ds.split_manual(select("embedding/y.py"), CONFIG)
+        planned, manual = ds.split_manual(select("embedding/y.py"), self.MANUAL)
         self.assertEqual((planned, manual), (["embedding"], {}))
 
     def test_all_skips_manual_services(self):
-        planned, manual = ds.split_manual(ds.select_from_input("all", CONFIG), CONFIG)
+        planned, manual = ds.split_manual(ds.select_from_input("all", self.MANUAL), self.MANUAL)
         self.assertNotIn("amplify-lambda", planned)
-        self.assertEqual(len(planned), len(ALL) - 1)
         self.assertEqual(list(manual), ["amplify-lambda"])
 
     def test_naming_a_manual_service_is_an_error(self):
         with self.assertRaises(ValueError) as caught:
-            ds.select_from_input("amplify-lambda,embedding", CONFIG)
+            ds.select_from_input("amplify-lambda,embedding", self.MANUAL)
         self.assertIn("deployed manually", str(caught.exception))
 
     def test_manual_services_must_be_registered_services(self):
@@ -214,11 +225,19 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(out.strip(), "[]")
 
+    def manual_config(self, tmp):
+        """A config in which amplify-lambda is a manual service. The real one has none."""
+        path = os.path.join(tmp, "config.json")
+        with open(path, "w") as handle:
+            json.dump(dict(CONFIG, manual_services={"amplify-lambda": "Deployed by hand in this test."}), handle)
+        return path
+
     def test_manual_out_file_and_planned_list(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "manual.json")
             code, out, err = self.run_main(
-                ["--changed-files", "-", "--manual-out", path], "amplify-lambda/a.py\nchat-billing/b.py\n"
+                ["--config", self.manual_config(tmp), "--changed-files", "-", "--manual-out", path],
+                "amplify-lambda/a.py\nchat-billing/b.py\n",
             )
             self.assertEqual(code, 0)
             self.assertEqual(json.loads(out), ["chat-billing"])
@@ -227,8 +246,15 @@ class CommandLine(unittest.TestCase):
             self.assertIn("deployed manually", err)
 
     def test_only_a_manual_service_changed(self):
-        code, out, _ = self.run_main(["--changed-files", "-"], "amplify-lambda/a.py\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            code, out, _ = self.run_main(
+                ["--config", self.manual_config(tmp), "--changed-files", "-"], "amplify-lambda/a.py\n"
+            )
         self.assertEqual((code, out.strip()), (0, "[]"))
+
+    def test_with_no_manual_services_amplify_lambda_is_planned(self):
+        code, out, _ = self.run_main(["--changed-files", "-"], "amplify-lambda/a.py\n")
+        self.assertEqual((code, json.loads(out)), (0, ["amplify-lambda"]))
 
     def test_bad_manual_input_fails(self):
         code, out, err = self.run_main(["--services", "nope"])
