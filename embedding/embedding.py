@@ -12,6 +12,7 @@ from pycommon.api.credentials import get_credentials
 from shared_functions import (
     generate_embeddings,
     generate_questions,
+    is_throttle_error,
     preprocess_text,
     embedding_model_name,
     qa_model_name,
@@ -26,6 +27,7 @@ from pycommon.rag import timing
 import page_images
 import datetime
 import time
+import random
 from rag.rag_secrets import get_rag_secrets_for_document
 from pycommon.authz import validated, setup_validated, add_api_access_types
 from schemata.schema_validation_rules import rules
@@ -125,6 +127,22 @@ states:
 """
 
 
+class ChunkThrottled(Exception):
+    """A chunk file hit a service limit (Bedrock/DynamoDB throttling). Not a failure: the queue message is kept and
+    delivered again after a delay, and nothing is marked failed."""
+
+
+THROTTLE_RETRY_BASE_SECONDS = 20
+THROTTLE_RETRY_MAX_SECONDS = 600
+
+
+def throttle_retry_delay(receive_count):
+    """Seconds before a throttled message is delivered again: 20, 40, 80... capped at 10 minutes, plus jitter so the
+    chunk files that were throttled together do not all come back at the same moment."""
+    delay = min(THROTTLE_RETRY_MAX_SECONDS, THROTTLE_RETRY_BASE_SECONDS * 2 ** max(0, receive_count - 1))
+    return int(delay + random.uniform(0, THROTTLE_RETRY_BASE_SECONDS))
+
+
 def trim_src(src):
     # Split the keyname by '.json'
     parts = src.split(".json")
@@ -146,7 +164,10 @@ def update_child_chunk_status(object_id, child_chunk, new_status, error_message=
     try:
         # First, verify the current status and validate the transition
         valid_transitions = {
-            "starting": ["processing", "failed"],
+            # starting -> completed: chunking writes the document's row (all unfinished chunks "starting") after its chunk files
+            # are already queued, so a chunk that was being embedded meanwhile finds "starting" when it finishes. The work is
+            # done and stored; rejecting it left such chunks "starting" forever and the document never completed.
+            "starting": ["processing", "completed", "failed"],
             "processing": ["completed", "failed"],
             "completed": [],  # Terminal state
             "failed": [],     # Terminal state
@@ -212,56 +233,57 @@ def update_child_chunk_status(object_id, child_chunk, new_status, error_message=
         # Add timestamp for tracking processing age
         current_time = datetime.datetime.now().isoformat()
 
-        # Ensure parent structure exists before setting child properties
-        # DynamoDB requires parent paths to exist before nested paths can be created
-        # First ensure 'data' exists, then ensure 'childChunks' exists
-        try:
-            # Step 1: Ensure 'data' object exists
-            table.update_item(
-                Key={"object_id": object_id},
-                UpdateExpression="SET #data = if_not_exists(#data, :empty_data)",
-                ExpressionAttributeNames={
-                    "#data": "data",
-                },
-                ExpressionAttributeValues={
-                    ":empty_data": {},
-                }
-            )
-            # Step 2: Ensure 'data.childChunks' exists (now that 'data' exists)
-            table.update_item(
-                Key={"object_id": object_id},
-                UpdateExpression="SET #data.#childChunks = if_not_exists(#data.#childChunks, :empty_chunks)",
-                ExpressionAttributeNames={
-                    "#data": "data",
-                    "#childChunks": "childChunks",
-                },
-                ExpressionAttributeValues={
-                    ":empty_chunks": {},
-                }
-            )
-        except Exception as init_error:
-            logger.warning(f"Structure initialization warning (non-critical): {init_error}")
-            # Continue - the main update will handle it
+        # Ensure the parent structure exists before setting child properties. DynamoDB requires parent paths to exist
+        # before nested paths can be created. Only needed the first time a chunk is written: when the chunk already has a
+        # status the path exists, and these three writes to the shared progress row are skipped.
+        if current_status is None:
+            try:
+                # Step 1: Ensure 'data' object exists
+                table.update_item(
+                    Key={"object_id": object_id},
+                    UpdateExpression="SET #data = if_not_exists(#data, :empty_data)",
+                    ExpressionAttributeNames={
+                        "#data": "data",
+                    },
+                    ExpressionAttributeValues={
+                        ":empty_data": {},
+                    }
+                )
+                # Step 2: Ensure 'data.childChunks' exists (now that 'data' exists)
+                table.update_item(
+                    Key={"object_id": object_id},
+                    UpdateExpression="SET #data.#childChunks = if_not_exists(#data.#childChunks, :empty_chunks)",
+                    ExpressionAttributeNames={
+                        "#data": "data",
+                        "#childChunks": "childChunks",
+                    },
+                    ExpressionAttributeValues={
+                        ":empty_chunks": {},
+                    }
+                )
+            except Exception as init_error:
+                logger.warning(f"Structure initialization warning (non-critical): {init_error}")
+                # Continue - the main update will handle it
 
-        # Now update the specific child chunk properties
-        # First ensure the chunk object exists, then update/increment version
-        try:
-            # Initialize the chunk object if it doesn't exist
-            table.update_item(
-                Key={"object_id": object_id},
-                UpdateExpression="SET #data.#childChunks.#chunkId = if_not_exists(#data.#childChunks.#chunkId, :empty_chunk)",
-                ExpressionAttributeNames={
-                    "#data": "data",
-                    "#childChunks": "childChunks",
-                    "#chunkId": str(child_chunk),
-                },
-                ExpressionAttributeValues={
-                    ":empty_chunk": {},
-                }
-            )
-        except Exception as chunk_init_error:
-            logger.warning(f"Chunk object initialization warning (non-critical): {chunk_init_error}")
-            # Continue - the chunk might already exist
+            # Now update the specific child chunk properties
+            # First ensure the chunk object exists, then update/increment version
+            try:
+                # Initialize the chunk object if it doesn't exist
+                table.update_item(
+                    Key={"object_id": object_id},
+                    UpdateExpression="SET #data.#childChunks.#chunkId = if_not_exists(#data.#childChunks.#chunkId, :empty_chunk)",
+                    ExpressionAttributeNames={
+                        "#data": "data",
+                        "#childChunks": "childChunks",
+                        "#chunkId": str(child_chunk),
+                    },
+                    ExpressionAttributeValues={
+                        ":empty_chunk": {},
+                    }
+                )
+            except Exception as chunk_init_error:
+                logger.warning(f"Chunk object initialization warning (non-critical): {chunk_init_error}")
+                # Continue - the chunk might already exist
 
         # Now safely update the chunk properties (chunk object now guaranteed to exist)
         update_expression = """
@@ -789,6 +811,7 @@ def lambda_handler(event, context):
             logger.warning(f"[LAMBDA_QUEUE_ANALYSIS] Failed to parse message {i+1}: {e}")
 
     account_data = None
+    throttled_messages = []
 
     for record_index, record in enumerate(event["Records"]):
         logger.info(
@@ -946,6 +969,25 @@ def lambda_handler(event, context):
                         f"[QUEUE_DELETE] 🗑️ Deleted failed message {record['messageId']} from queue to prevent retries"
                     )
 
+            except ChunkThrottled as throttled:
+                # Keep the message (no delete) and hide it for a growing delay; the invocation fails at the end so
+                # Lambda does not delete it. Work already stored is skipped when the chunk file is tried again.
+                receive_count = int(record.get("attributes", {}).get("ApproximateReceiveCount", 1))
+                delay = throttle_retry_delay(receive_count)
+                logger.warning(
+                    f"[CHUNK_THROTTLED] chunk {childChunk} of {trimmed_src} throttled (attempt {receive_count}); "
+                    f"retrying in {delay}s: {throttled}"
+                )
+                try:
+                    sqs.change_message_visibility(
+                        QueueUrl=embedding_chunks_index_queue,
+                        ReceiptHandle=record["receiptHandle"],
+                        VisibilityTimeout=delay,
+                    )
+                except Exception as visibility_error:
+                    logger.warning(f"[CHUNK_THROTTLED] could not set the retry delay: {visibility_error}")
+                throttled_messages.append(record.get("messageId", "unknown"))
+
             except Exception as e:
                 error_type = type(e).__name__
                 error_message = str(e)
@@ -1030,6 +1072,10 @@ def lambda_handler(event, context):
                 logger.error(
                     f"[QUEUE_DELETE_ERROR] Failed to delete message after critical error: {delete_error}"
                 )
+
+    if throttled_messages:
+        # Failing the invocation is what keeps these messages on the queue (the others were already deleted one by one).
+        raise Exception(f"{len(throttled_messages)} chunk file(s) throttled and will be retried: {throttled_messages}")
 
     logger.info(
         f"[LAMBDA_COMPLETE] ✅ Lambda function completed processing all messages"
@@ -1474,6 +1520,17 @@ def embed_chunks(data, childChunk, embedding_progress_table, db_connection, acco
 
                 except Exception as e:
                     error_msg = f"Error processing local chunk {local_chunk_index} of child chunk {childChunk} in {src}: {str(e)}"
+                    if is_throttle_error(e):
+                        # Only too busy right now: leave the chunk and the document as they are and let the queue try again.
+                        logger.warning(f"[LOCAL_CHUNK_THROTTLED] {error_msg}")
+                        if not db_connection.closed:
+                            db_connection.rollback()
+                            if namespace_for_source(src) is not EmbeddingNamespace.GLOBAL2:
+                                # Postgres rows are plain INSERTs committed per local chunk: clear this chunk file's rows
+                                # so the retry does not store them twice. (global2 vectors are overwritten by key.)
+                                cursor.execute("DELETE FROM embeddings WHERE src = %s AND child_chunk = %s", (src, str(childChunk)))
+                                db_connection.commit()
+                        raise ChunkThrottled(error_msg) from e
                     logger.error(f"[LOCAL_CHUNK_ERROR] ❌ {error_msg}")
 
                     # NOTE: Don't log LocalChunkProcessingFailure here if it's already been logged
@@ -1528,6 +1585,8 @@ def embed_chunks(data, childChunk, embedding_progress_table, db_connection, acco
         stopwatch.emit("embed_chunk_file", src=trimmed_src, child=childChunk, local_chunks=len(local_chunks))
         return True, src, None
 
+    except ChunkThrottled:
+        raise   # not a failure: lambda_handler puts the message back on the queue
     except Exception as e:
         error_msg = f"Critical error in embed_chunks for child chunk {childChunk} of {src}: {str(e)}"
         logger.exception(f"[EMBED_CHUNKS_CRITICAL_ERROR] ❌ {error_msg}")
