@@ -79,6 +79,21 @@ class Rules(unittest.TestCase):
         # A custom resource nobody has looked at yet is red until it is added to the list on purpose.
         self.assertEqual(self.level("Modify", "Custom::SomethingNew", "Conditional"), "red")
 
+    def test_layer_versions_are_expected_to_be_replaced(self):
+        for replacement in ("True", "Conditional"):
+            self.assertEqual(self.level("Modify", "AWS::Lambda::LayerVersion", replacement), "expected")
+
+    def test_expected_replacements_cover_only_a_modify_of_the_listed_type(self):
+        self.assertEqual(self.level("Remove", "AWS::Lambda::LayerVersion"), "red")
+        self.assertIsNone(self.level("Modify", "AWS::Lambda::LayerVersion", "False"))
+        self.assertIsNone(self.level("Add", "AWS::Lambda::LayerVersion"))
+        for resource_type in ("AWS::DynamoDB::Table", "AWS::S3::Bucket", "AWS::Lambda::Function", "AWS::IAM::Role"):
+            self.assertEqual(self.level("Modify", resource_type, "True"), "red", resource_type)
+
+    def test_nothing_that_holds_data_is_an_expected_replacement(self):
+        self.assertEqual(list(RULES["expected"]), ["AWS::Lambda::LayerVersion"])
+        self.assertFalse(set(RULES["expected"]) & set(RULES["stateful"]))
+
     def test_in_place_changes_and_adds_are_not_destructive(self):
         self.assertIsNone(self.level("Modify", "AWS::DynamoDB::Table", "False"))
         self.assertIsNone(self.level("Add", "AWS::DynamoDB::Table"))
@@ -519,7 +534,11 @@ class LayerReplaceRun(unittest.TestCase):
         self.assertEqual(self.result["data_risk"], [])
 
     def test_each_screenshot_row_lands_where_expected(self):
-        self.assertEqual(red_ids(self.result), {"MarkitdownLambdaLayer", "PythonRequirementsLambdaLayer"})
+        self.assertEqual(self.result["destructive"], [])
+        self.assertEqual(
+            {row["logical_id"] for row in self.result["expected"]},
+            {"MarkitdownLambdaLayer", "PythonRequirementsLambdaLayer"},
+        )
         self.assertEqual([row["logical_id"] for row in self.result["demoted"]], ["ParamStoreAutoPopulate"])
         self.assertEqual(
             [row["logical_id"] for row in self.result["ignored_destructive"]], ["ApiGatewayDeployment1796250253793"]
@@ -531,10 +550,18 @@ class LayerReplaceRun(unittest.TestCase):
         self.assertNotIn("[!CAUTION]", text)
         self.assertIn("executed automatically", text)
 
-    def test_with_auto_execute_off_the_old_warning_is_unchanged(self):
+    def test_there_is_no_caution_block_for_it_even_with_auto_execute_off(self):
         text = ac.render_summary(analyzed("lambda-layer-replace.json"))
-        self.assertIn("[!CAUTION]", text)
+        self.assertNotIn("[!CAUTION]", text)
+        self.assertIn("2 x AWS::Lambda::LayerVersion", text)
+        self.assertIn("`expected_replacements`", text)
         self.assertIn("This run did not execute the change set", text)
+
+    def test_the_overview_counts_them_as_known_noise(self):
+        results = {"amplify-lambda": analyzed("lambda-layer-replace.json", "amplify-lambda")}
+        text = ac.render_overview(["amplify-lambda"], results)
+        self.assertNotIn("[!CAUTION]", text)
+        self.assertRegex(text, r"\| 1 \| `amplify-lambda` \|.*\| 0 \| 3 \|")
 
 
 class AutoExecuteWording(unittest.TestCase):
@@ -577,13 +604,13 @@ class OverviewOutcomes(unittest.TestCase):
     def test_all_executed(self):
         results = {
             "a": executed(analyzed("normal.json", "a", auto_execute=True)),
-            "b": executed(analyzed("lambda-layer-replace.json", "b", auto_execute=True)),
+            "b": executed(analyzed("stateless-remove.json", "b", auto_execute=True)),
         }
         text = self.overview(["a", "b"], results)
         self.assertIn("All change sets with changes were executed automatically", text)
         self.assertNotIn("[!CAUTION]", text)
         self.assertIn("[!NOTE]", text)
-        self.assertIn("`MarkitdownLambdaLayer` (AWS::Lambda::LayerVersion): Replace (True)", text)
+        self.assertIn("`LegacyPolicy` (AWS::IAM::ManagedPolicy): Remove", text)
 
     def test_held_service_blocks_the_ones_after_it(self):
         results = {

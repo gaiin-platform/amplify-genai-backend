@@ -39,7 +39,7 @@ The decision is made per service from `describe-change-set`:
 
 * "Can hold data" means the resource type is listed under `stateful_resource_types` in `.github/scripts/deploy-config.json`: DynamoDB tables, S3 buckets, RDS instances and clusters, SQS queues, SNS topics, Secrets Manager secrets, KMS keys, Cognito user pools, and similar. An unknown type, or a config without the list, counts as data.
 * Red changes on **any other type** do not hold the change set. That includes replaced Lambda layer versions, Lambda functions, IAM policies and API Gateway resources. They are still listed in the summary, in a note.
-* Noise (`conditional_replacement_noise`) and ignored removals (`always_ignored_removals`) never hold a change set either. Replacing a Lambda layer version (`ReplaceAndDelete` in the Console), the `Custom::ParamStorePopulate` conditional replacement and the removal of an API Gateway deployment are all in this group. They appear on nearly every run.
+* Noise (`conditional_replacement_noise`), expected replacements (`expected_replacements`) and ignored removals (`always_ignored_removals`) never hold a change set either. Replacing a Lambda layer version (`ReplaceAndDelete` in the Console), the `Custom::ParamStorePopulate` conditional replacement and the removal of an API Gateway deployment are all in this group. They appear on nearly every run.
 * A `Modify` that does not replace anything, such as changing a table's throughput, is not a delete and executes automatically.
 * Nothing is executed in a **test run**, or in a run where a **manual service** changed. In both the change sets are left as before.
 
@@ -85,14 +85,17 @@ Every Lambda function in a service shows as `Modify` on every run. Serverless up
 
 A change is destructive when its action is `Remove`, or when it is a `Modify` with a replacement of `True` or `Conditional`. A replacement deletes the resource and creates a new, empty one.
 
-**Every destructive change is red by default.** That covers tables, buckets, the RDS cluster, queues, topics, secrets, keys and any type added later. Red decides what the reviewer sees. Whether red also holds the change set is decided separately, by `stateful_resource_types` (see "Execute or hold"). Two narrow exceptions exist, both in `.github/scripts/deploy-config.json`:
+**Every destructive change is red by default.** That covers tables, buckets, the RDS cluster, queues, topics, secrets, keys and any type added later. Red decides what the reviewer sees. Whether red also holds the change set is decided separately, by `stateful_resource_types` (see "Execute or hold"). Three narrow exceptions exist, all in `.github/scripts/deploy-config.json`:
 
 | List | Effect | Rule |
 |---|---|---|
 | `conditional_replacement_noise` | Shown as a note, not in red | Only when the type is listed **and** the change is a `Modify` with replacement `Conditional` |
 | `always_ignored_removals` | Not flagged | Only the `Remove` of `AWS::ApiGateway::Deployment`, which Serverless recreates on every deploy |
+| `expected_replacements` | Shown as a note, not in red | Only when the type is listed **and** the change is a `Modify` with replacement `True` or `Conditional`. Today that is `AWS::Lambda::LayerVersion` |
 
-A `Remove` or a replacement of `True` is never demoted, even for a listed type. Both lists need exact type names. The scripts reject wildcards such as `Custom::*`.
+A `Remove` is never demoted, even for a listed type, and neither is a replacement of `True` unless the type is under `expected_replacements`. All lists need exact type names. The scripts reject wildcards such as `Custom::*`.
+
+A Lambda layer version is immutable, so every change to a layer replaces it. CloudFormation publishes a new version, switches the functions that use it, and deletes the old version in the same update (`ReplaceAndDelete` in the Console). `amplify-lambda` and `embedding` do this on most runs, so it is a note and not a warning. A `Remove` of a layer version stays red.
 
 The noise list holds `AWS::Lambda::Permission` and three custom resources (`Custom::ParamStorePopulate`, `Custom::AgentCoreWebSearch` and `Custom::ApiGatewayTimeout`). They refer to a Lambda function by its ARN. Because every function is a `Modify` on every run, CloudFormation cannot confirm the ARN stays the same until execution, and reports `Conditional`. The ARN only changes if the function is renamed.
 
