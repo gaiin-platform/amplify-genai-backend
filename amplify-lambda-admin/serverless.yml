@@ -290,6 +290,7 @@ resources:
                 - dynamodb:Query
                 - dynamodb:Scan
                 - dynamodb:GetItem
+                - dynamodb:BatchGetItem   # get_configs reads every admin config row in one call
                 - dynamodb:PutItem
                 - dynamodb:UpdateItem
                 - s3:ListBucket
