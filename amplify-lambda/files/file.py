@@ -2074,19 +2074,6 @@ def delete_file(event, context, current_user, name, data):
             file_contents_hash = hash_response["Item"].get("hash")
             logger.debug("Global Key: %s", global_key)
 
-            # An assistant saves the id of the document it searches, not a copy. Deleting the file from the user's file
-            # list must therefore leave the text and embeddings in place while an assistant still lists the file.
-            # Only the owner's (or their group's) assistants can be looked up cheaply; if the lookup fails the content is
-            # kept, since deleting it cannot be undone.
-            if any(file_used_by_assistants(owner, key, on_error=True) for owner in dict.fromkeys([key.split("/")[0], current_user])):
-                logger.info("An assistant still uses %s: removing it from the file list only, content and embeddings kept", key)
-                delete_file_from_table(key)
-                return {
-                    "success": True,
-                    "message": "File removed from your files. An assistant still uses it, so its content was kept.",
-                    "keptForAssistant": True,
-                }
-
         # Get all access entries for this file
         oa_table = os.environ["OBJECT_ACCESS_DYNAMODB_TABLE"]
         object_access_table = dynamodb.Table(oa_table)
@@ -2122,6 +2109,21 @@ def delete_file(event, context, current_user, name, data):
             return {
                 "success": False,
                 "message": "Current user has no access to this file",
+            }
+
+        # An assistant saves the id of the document it searches, not a copy. Deleting the file from the user's file
+        # list must therefore leave the text and embeddings in place while an assistant still lists the file.
+        # This runs only after the caller is known to have access to the file. Only the owner's (or their group's)
+        # assistants can be looked up cheaply; if the lookup fails the content is kept, since deleting it cannot be undone.
+        if not is_media_file and any(
+            file_used_by_assistants(owner, key, on_error=True) for owner in dict.fromkeys([key.split("/")[0], current_user])
+        ):
+            logger.info("An assistant still uses %s: removing it from the file list only, content and embeddings kept", key)
+            delete_file_from_table(key)
+            return {
+                "success": True,
+                "message": "File removed from your files. An assistant still uses it, so its content was kept.",
+                "keptForAssistant": True,
             }
 
         # Handle deletion paths
