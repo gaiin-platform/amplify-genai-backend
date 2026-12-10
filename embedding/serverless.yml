@@ -30,7 +30,9 @@ custom:
     
 
   prune:
-    automatic: true
+    # The deploy pipeline passes --param="pruneAutomatic=false", because pruning acts outside
+    # the change set. Manual deploys keep the default (true).
+    automatic: ${strToBool(${param:pruneAutomatic, 'true'})}
     includeLayers: true
     number: 5
 

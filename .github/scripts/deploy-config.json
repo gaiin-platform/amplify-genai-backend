@@ -1,0 +1,74 @@
+{
+  "services": [
+    "amplify-lambda",
+    "amplify-assistants",
+    "amplify-lambda-admin",
+    "amplify-lambda-api",
+    "amplify-lambda-artifacts",
+    "amplify-lambda-js",
+    "amplify-lambda-ops",
+    "chat-billing",
+    "data-disclosure",
+    "embedding",
+    "object-access",
+    "amplify-lambda-assistants-api",
+    "amplify-lambda-assistants-api-google",
+    "amplify-lambda-assistants-api-office365",
+    "amplify-agent-loop-lambda"
+  ],
+  "excluded_folders": {
+    "amplify-lambda-python-base": "Template (service: example-service). Never deployed."
+  },
+  "manual_services": {
+    "amplify-lambda": "Its domain manager plugin reads and updates API Gateway during deploy, and the pipeline role has no API Gateway access. Deploy it by hand until that access is granted, then remove this entry."
+  },
+  "shared_paths": [
+    "lambda_layers/",
+    "npm-shims/",
+    "package.json",
+    "package-lock.json",
+    "serverless-compose.yml"
+  ],
+  "ignored_suffixes": [
+    ".md"
+  ],
+  "ignored_dirs": [
+    "docs"
+  ],
+  "always_ignored_removals": {
+    "AWS::ApiGateway::Deployment": "Serverless creates a new Deployment with a timestamped ID on every deploy and removes the old one."
+  },
+  "stateful_resource_types": [
+    "AWS::DynamoDB::Table",
+    "AWS::DynamoDB::GlobalTable",
+    "AWS::S3::Bucket",
+    "AWS::RDS::DBInstance",
+    "AWS::RDS::DBCluster",
+    "AWS::SQS::Queue",
+    "AWS::SNS::Topic",
+    "AWS::SecretsManager::Secret",
+    "AWS::KMS::Key",
+    "AWS::Cognito::UserPool",
+    "AWS::OpenSearchService::Domain",
+    "AWS::EFS::FileSystem",
+    "AWS::Kinesis::Stream",
+    "AWS::Events::EventBus"
+  ],
+  "conditional_replacement_noise": {
+    "AWS::Lambda::Permission": "Refers to its function by ARN. CloudFormation cannot confirm the ARN is unchanged until execution, so it reports Conditional on every deploy.",
+    "Custom::ParamStorePopulate": "Re-runs on every deploy by design (TriggerHash is ${sls:instanceId}) and refers to its function by ARN.",
+    "Custom::AgentCoreWebSearch": "Re-runs on every deploy by design (TriggerHash is ${sls:instanceId}) and refers to its function by ARN."
+  },
+  "var_file_public_keys": [
+    "DEP_NAME",
+    "DEP_REGION",
+    "AWS_ACCOUNT_ID",
+    "CHANGE_SET_BOOLEAN",
+    "LOG_LEVEL",
+    "IDP_PREFIX",
+    "API_VERSION",
+    "ASSISTANTS_OPENAI_PROVIDER",
+    "EMBEDDING_PURPOSE",
+    "WEB_SEARCH_AGENTCORE_REGION"
+  ]
+}

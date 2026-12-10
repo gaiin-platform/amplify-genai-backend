@@ -1,0 +1,191 @@
+{
+  "Changes": [
+    {
+      "Type": "Resource",
+      "ResourceChange": {
+        "Action": "Modify",
+        "LogicalResourceId": "RagPostgresDbCluster",
+        "ResourceType": "AWS::RDS::DBCluster",
+        "Scope": [
+          "Properties"
+        ],
+        "Details": [
+          {
+            "Target": {
+              "Attribute": "Properties",
+              "Name": "DBClusterIdentifier",
+              "RequiresRecreation": "Always"
+            },
+            "Evaluation": "Dynamic",
+            "ChangeSource": "ResourceAttribute"
+          }
+        ],
+        "PhysicalResourceId": "amplify-demo-admin-dev-RagPostgresDbCluster",
+        "Replacement": "Conditional"
+      }
+    },
+    {
+      "Type": "Resource",
+      "ResourceChange": {
+        "Action": "Modify",
+        "LogicalResourceId": "DocumentIndexQueue",
+        "ResourceType": "AWS::SQS::Queue",
+        "Scope": [
+          "Properties"
+        ],
+        "Details": [
+          {
+            "Target": {
+              "Attribute": "Properties",
+              "Name": "QueueName",
+              "RequiresRecreation": "Always"
+            },
+            "Evaluation": "Dynamic",
+            "ChangeSource": "ResourceAttribute"
+          }
+        ],
+        "PhysicalResourceId": "amplify-demo-admin-dev-DocumentIndexQueue",
+        "Replacement": "Conditional"
+      }
+    },
+    {
+      "Type": "Resource",
+      "ResourceChange": {
+        "Action": "Modify",
+        "LogicalResourceId": "AdminSecret",
+        "ResourceType": "AWS::SecretsManager::Secret",
+        "Scope": [
+          "Properties"
+        ],
+        "Details": [
+          {
+            "Target": {
+              "Attribute": "Properties",
+              "Name": "Name",
+              "RequiresRecreation": "Always"
+            },
+            "Evaluation": "Static",
+            "ChangeSource": "DirectModification"
+          }
+        ],
+        "PhysicalResourceId": "amplify-demo-admin-dev-AdminSecret",
+        "Replacement": "True"
+      }
+    },
+    {
+      "Type": "Resource",
+      "ResourceChange": {
+        "Action": "Remove",
+        "LogicalResourceId": "AlertsTopic",
+        "ResourceType": "AWS::SNS::Topic",
+        "Scope": [],
+        "Details": [],
+        "PhysicalResourceId": "amplify-demo-admin-dev-AlertsTopic"
+      }
+    },
+    {
+      "Type": "Resource",
+      "ResourceChange": {
+        "Action": "Modify",
+        "LogicalResourceId": "GetUnderscoreadminUnderscoreconfigLambdaPermissionApiGateway",
+        "ResourceType": "AWS::Lambda::Permission",
+        "Scope": [
+          "Properties"
+        ],
+        "Details": [
+          {
+            "Target": {
+              "Attribute": "Properties",
+              "Name": "Principal",
+              "RequiresRecreation": "Always"
+            },
+            "Evaluation": "Static",
+            "ChangeSource": "DirectModification"
+          }
+        ],
+        "PhysicalResourceId": "amplify-demo-admin-dev-GetUnderscoreadminUnderscoreconfigLam",
+        "Replacement": "True"
+      }
+    },
+    {
+      "Type": "Resource",
+      "ResourceChange": {
+        "Action": "Remove",
+        "LogicalResourceId": "OldUnderscoreendpointLambdaPermissionApiGateway",
+        "ResourceType": "AWS::Lambda::Permission",
+        "Scope": [],
+        "Details": [],
+        "PhysicalResourceId": "amplify-demo-admin-dev-OldUnderscoreendpointLambdaPermission"
+      }
+    },
+    {
+      "Type": "Resource",
+      "ResourceChange": {
+        "Action": "Modify",
+        "LogicalResourceId": "ApiTimeoutSetting",
+        "ResourceType": "Custom::ApiGatewayTimeout",
+        "Scope": [
+          "Properties"
+        ],
+        "Details": [
+          {
+            "Target": {
+              "Attribute": "Properties",
+              "Name": "ServiceToken",
+              "RequiresRecreation": "Always"
+            },
+            "Evaluation": "Dynamic",
+            "ChangeSource": "ResourceAttribute"
+          }
+        ],
+        "PhysicalResourceId": "amplify-demo-admin-dev-ApiTimeoutSetting",
+        "Replacement": "Conditional"
+      }
+    },
+    {
+      "Type": "Resource",
+      "ResourceChange": {
+        "Action": "Modify",
+        "LogicalResourceId": "TestUnderscoreendpointLambdaPermissionApiGateway",
+        "ResourceType": "AWS::Lambda::Permission",
+        "Scope": [
+          "Properties"
+        ],
+        "Details": [
+          {
+            "Target": {
+              "Attribute": "Properties",
+              "Name": "FunctionName",
+              "RequiresRecreation": "Always"
+            },
+            "Evaluation": "Dynamic",
+            "ChangeSource": "ResourceAttribute"
+          }
+        ],
+        "PhysicalResourceId": "amplify-demo-admin-dev-TestUnderscoreendpointLambdaPermissio",
+        "Replacement": "Conditional"
+      }
+    }
+  ],
+  "ChangeSetName": "gha-1007-1-abcdef0",
+  "ChangeSetId": "arn:aws:cloudformation:us-east-1:123456789012:changeSet/gha-1007-1-abcdef0/9f8e7d6c-aaaa-bbbb-cccc-ddddeeeeffff",
+  "StackId": "arn:aws:cloudformation:us-east-1:123456789012:stack/amplify-demo-admin-dev/0a1b2c3d-1111-2222-3333-444455556666",
+  "StackName": "amplify-demo-admin-dev",
+  "Parameters": [],
+  "CreationTime": "2026-12-01T16:00:00.000000+00:00",
+  "ExecutionStatus": "AVAILABLE",
+  "Status": "CREATE_COMPLETE",
+  "NotificationARNs": [],
+  "RollbackConfiguration": {},
+  "Capabilities": [
+    "CAPABILITY_IAM",
+    "CAPABILITY_NAMED_IAM"
+  ],
+  "Tags": [
+    {
+      "Key": "STAGE",
+      "Value": "dev"
+    }
+  ],
+  "IncludeNestedStacks": false
+}

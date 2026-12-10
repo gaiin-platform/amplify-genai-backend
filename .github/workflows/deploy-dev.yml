@@ -1,0 +1,558 @@
+# =============================================================================
+# deploy-dev.yml  --  create CloudFormation change sets for the dev stage, and
+#                     execute the ones that cannot lose data
+#
+#   detect  : which service folders changed? (JSON list, in dependency order)
+#   plan    : push / manual run : one service at a time, in dependency order.
+#                                 `sls deploy` creates a NAMED change set, which is analyzed.
+#               no delete or replacement of a resource that can hold data
+#                                 -> EXECUTED here, when AUTO_EXECUTE_CHANGESETS is "true"
+#               delete or replacement of a table, bucket, database, ... (stateful_resource_types)
+#                                 -> HELD. Left for a person to review and execute from the AWS
+#                                    Console (CloudFormation -> stack -> Change sets). The job
+#                                    fails on purpose, so the services after it do not run.
+#             pull request      : `sls package` only. No change set is created or executed.
+#   summary : one table with every change set of the run, in execution order.
+#
+# Nothing is executed until the `development` Environment variable AUTO_EXECUTE_CHANGESETS
+# is "true". Test runs (any ref other than dev) never execute, and neither does a run in
+# which a manual service changed.
+#
+# Runs from the dev branch name their change sets gha-<run>-<attempt>-<sha>.
+# Runs from any other ref are tests: gha-test-<run>-<attempt>-<sha>. The two
+# kinds never delete each other.
+#
+# Service list, manual services, shared paths and the warning rules live in
+# .github/scripts/deploy-config.json. See docs/deployment-pipeline.md.
+# =============================================================================
+name: Deploy Dev (create change sets)
+
+on:
+  push:
+    branches: [dev]
+  pull_request:
+    branches: [dev]
+  workflow_dispatch:
+    inputs:
+      services:
+        description: "Service folders, comma separated, or 'all'"
+        required: true
+        type: string
+
+# No paths-ignore on purpose: a skipped run can leave required PR checks pending.
+# The detect job returns [] for docs-only and workflow-only changes instead.
+
+permissions:
+  contents: read
+
+concurrency:
+  # One run at a time on dev, and never cancel a run that is creating change sets.
+  # GitHub keeps only one pending run per group, so a queued run can be replaced
+  # by a newer one. That is safe here because the detect job diffs against the
+  # last SUCCESSFUL run, not against the previous push.
+  group: deploy-dev-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.number) || 'dev' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  STAGE: dev
+  DEPLOY_BRANCH: dev
+  EXPECTED_OSLS_VERSION: "3.79.0"
+  DEPLOY_CONFIG: .github/scripts/deploy-config.json
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 1. Which services changed?
+  # ---------------------------------------------------------------------------
+  detect:
+    name: Detect changed services
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read   # look up the last successful run of this workflow
+    outputs:
+      services: ${{ steps.pick.outputs.services }}
+      manual: ${{ steps.pick.outputs.manual }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # full history, the diff needs older commits
+
+      - name: Self-test pipeline scripts
+        run: python3 -m unittest discover -s .github/scripts/tests
+
+      - name: Select services
+        id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          ACTOR: ${{ github.actor }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          INPUT_SERVICES: ${{ inputs.services }}
+        run: |
+          set -euo pipefail
+          detect() {
+            python3 .github/scripts/detect_services.py --config "$DEPLOY_CONFIG" --repo-root . \
+              --manual-out "$RUNNER_TEMP/manual.json" "$@"
+          }
+          usable() { [ -n "$1" ] && git cat-file -e "${1}^{commit}" 2>/dev/null && git merge-base --is-ancestor "$1" HEAD; }
+
+          base_note=""
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            json="$(detect --services "$INPUT_SERVICES")"
+            base_note="manual selection"
+          else
+            range=""
+            if [ "$EVENT" = "pull_request" ]; then
+              range="${PR_BASE}...${PR_HEAD}"
+              base_note="pull request base ${PR_BASE::7}"
+            else
+              # Diff against the last successful run of this workflow on this branch, so
+              # changes from failed or replaced runs are picked up again. Fall back to the
+              # previous push, then to every service.
+              workflow_file="$(basename "${GITHUB_WORKFLOW_REF%@*}")"
+              last_ok="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/${workflow_file}/runs?branch=${GITHUB_REF_NAME}&event=push&status=success&per_page=1" \
+                           --jq '.workflow_runs[0].head_sha // empty' 2>/dev/null || true)"
+              if usable "$last_ok"; then
+                range="${last_ok}..HEAD"
+                base_note="last successful run ${last_ok::7}"
+              elif usable "$PUSH_BEFORE"; then
+                range="${PUSH_BEFORE}..HEAD"
+                base_note="previous push ${PUSH_BEFORE::7} (no earlier successful run found)"
+              fi
+            fi
+
+            if [ -z "$range" ]; then
+              echo "::warning::No usable base commit (first run or force push). Selecting every service."
+              json="$(detect --services all)"
+              base_note="no usable base commit, every service selected"
+            else
+              git -c core.quotepath=false diff --name-only --no-renames -z "$range" > "$RUNNER_TEMP/changed-files"
+              echo "::group::Changed files (${range})"
+              tr '\0' '\n' < "$RUNNER_TEMP/changed-files"
+              echo "::endgroup::"
+              json="$(detect --changed-files "$RUNNER_TEMP/changed-files")"
+            fi
+          fi
+
+          echo "services=$json" >> "$GITHUB_OUTPUT"
+
+          # Services under manual_services in the config are never planned. Say so loudly
+          # when one of them changed, because other services depend on them.
+          manual="$(jq -r 'keys | join(", ")' "$RUNNER_TEMP/manual.json" 2>/dev/null || true)"
+          echo "manual=$manual" >> "$GITHUB_OUTPUT"
+          if [ -n "$manual" ] && [ "$EVENT" != "pull_request" ]; then
+            echo "::warning title=Not handled by this run: ${manual}::${manual} is deployed by hand and was left out of this run. If it changed, deploy it before executing any change set from this run."
+          fi
+
+          is_test=false
+          if [ "$EVENT" != "pull_request" ] && [ "$GITHUB_REF" != "refs/heads/${DEPLOY_BRANCH}" ]; then
+            is_test=true
+            if [ "$json" != "[]" ]; then
+              echo "::warning title=Test run, not from ${DEPLOY_BRANCH}::This run was started from ${GITHUB_REF}. Its change sets are named gha-test-* and must not be executed."
+            fi
+          fi
+          {
+            echo "### Services selected"
+            echo "Compared against: ${base_note}"
+            echo
+            if [ -n "$manual" ]; then
+              echo "> [!IMPORTANT]"
+              if [ "$EVENT" = "pull_request" ]; then
+                echo "> **\`${manual}\` changed and is deployed by hand.** This pipeline does not validate it. It needs a manual deploy after the merge."
+              else
+                echo "> **\`${manual}\` is deployed by hand and was left out of this run.** If it changed, deploy it first. Other services depend on it, so do that before executing any change set from this run."
+              fi
+              echo "> The reason is under \`manual_services\` in deploy-config.json."
+              echo
+            fi
+            if [ "$json" = "[]" ]; then
+              echo "None. Nothing will be packaged or deployed by this run."
+            else
+              jq -r '.[] | "1. `\(.)`"' <<< "$json"
+              if [ "$is_test" = true ]; then
+                echo
+                echo "> [!WARNING]"
+                echo "> **Test run.** Started from \`${GITHUB_REF}\`, not from \`${DEPLOY_BRANCH}\`. Change sets are named \`gha-test-*\` and must not be executed."
+              fi
+              if [ "$EVENT" = "pull_request" ] && [ "$ACTOR" = "dependabot[bot]" ]; then
+                echo
+                echo "Validation is skipped for Dependabot pull requests, because they get no Environment secrets."
+              fi
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------
+  # 2. Plan.
+  #      push / manual run : create a named change set per service, one at a time,
+  #                          in dependency order, stopping at the first failure.
+  #                          The change set is NOT executed.
+  #      pull request      : `sls package` only, services in parallel.
+  # ---------------------------------------------------------------------------
+  plan:
+    name: Plan
+    needs: detect
+    # Skipped for pull requests from forks and from Dependabot: neither gets the
+    # Environment secret, so the job could only fail.
+    if: >-
+      needs.detect.outputs.services != '[]' &&
+      (github.event_name != 'pull_request' ||
+       (github.event.pull_request.head.repo.full_name == github.repository &&
+        github.actor != 'dependabot[bot]'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 90   # executing a change set can take long (databases, ...)
+    # Each Environment holds its own role ARN, region and var-file secret.
+    #   development    : restricted to the dev branch. Role may create, describe, delete
+    #                    and execute change sets. Also holds the variable
+    #                    AUTO_EXECUTE_CHANGESETS ("true" turns automatic execution on).
+    #   development-pr : used by pull requests. Read-only role, enough for `sls package`.
+    #                    Approving a run here runs the pull request's code with the
+    #                    var-file secret. See "Before approving a pull request run"
+    #                    in docs/deployment-pipeline.md.
+    environment: ${{ github.event_name == 'pull_request' && 'development-pr' || 'development' }}
+    permissions:
+      contents: read
+      id-token: write   # AWS OIDC
+    strategy:
+      # Pull requests only package, so they can run side by side and report every failure.
+      fail-fast: ${{ github.event_name != 'pull_request' }}
+      max-parallel: ${{ github.event_name == 'pull_request' && 5 || 1 }}
+      matrix:
+        service: ${{ fromJSON(needs.detect.outputs.services) }}
+    env:
+      SERVICE: ${{ matrix.service }}
+      MANUAL_SERVICES: ${{ needs.detect.outputs.manual }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # the summary lists commits since the stack was last updated
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            amplify-lambda-js/package-lock.json
+
+      # Services with `dockerizePip: non-linux` install Python packages directly on
+      # the runner, so the matching Python versions must be present.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: |
+            3.11
+            3.12
+
+      # Runs before any dependency is installed, so every later step is covered by the masks.
+      - name: Write var/dev-var.yml from secret and mask its values
+        env:
+          DEV_VAR_YML_B64: ${{ secrets.DEV_VAR_YML_B64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "$DEV_VAR_YML_B64" ]; then
+            echo "::error::Secret DEV_VAR_YML_B64 is not set for this Environment."
+            exit 1
+          fi
+          umask 077
+          mkdir -p var
+          printf '%s' "$DEV_VAR_YML_B64" | base64 -d > "var/${STAGE}-var.yml"
+          # Sanity check only. Never print this file.
+          if ! grep -q '^DEP_NAME:' "var/${STAGE}-var.yml"; then
+            echo "::error::var/${STAGE}-var.yml has no DEP_NAME. Check the DEV_VAR_YML_B64 secret."
+            exit 1
+          fi
+          # Registers each value as a mask, so an accidental print shows *** in the log.
+          python3 .github/scripts/mask_var_file.py "var/${STAGE}-var.yml" --config "$DEPLOY_CONFIG"
+
+      - name: Install dependencies
+        run: |
+          set -euo pipefail
+          npm ci
+          if [ -f "$SERVICE/package-lock.json" ]; then (cd "$SERVICE" && npm ci); fi
+
+      - name: Verify osls version
+        working-directory: ${{ matrix.service }}
+        run: |
+          set -euo pipefail
+          version="$(npx --no-install sls --version)"
+          echo "$version"
+          if ! grep -qF "osls version: ${EXPECTED_OSLS_VERSION}" <<< "$version"; then
+            echo "::error::Expected osls ${EXPECTED_OSLS_VERSION}. Check package.json and package-lock.json."
+            exit 1
+          fi
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
+        with:
+          role-to-assume: ${{ vars.AWS_IAM_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          audience: sts.amazonaws.com
+          role-session-name: GitHubActions-deploy-dev-${{ github.run_id }}
+
+      # ---- service-specific prep ----
+      # amplify-lambda is under manual_services today, so this step does not run yet
+      # and has not been tried in CI. It is kept for when the service joins the pipeline.
+      - name: Prep amplify-lambda (markitdown layer)
+        if: matrix.service == 'amplify-lambda'
+        working-directory: amplify-lambda/markitdown
+        run: |
+          set -euo pipefail
+          # The script runs pip inside Docker with a bind mount. On Linux the files it
+          # creates belong to root, so run it as root and hand the result back.
+          sudo ./markitdown.sh
+          sudo chown -R "$(id -u):$(id -g)" .
+
+      # ---- pull requests: validate only ----
+      - name: Package (pull request validation)
+        if: github.event_name == 'pull_request'
+        working-directory: ${{ matrix.service }}
+        run: |
+          set -euo pipefail
+          npx --no-install sls package --stage "$STAGE"
+          echo "### \`${SERVICE}\`: packaged successfully (validation only, no change set created)" >> "$GITHUB_STEP_SUMMARY"
+
+      # ---- push / manual run: create the change set, do NOT execute ----
+      - name: Create change set
+        if: github.event_name != 'pull_request'
+        id: cs
+        working-directory: ${{ matrix.service }}
+        run: |
+          set -euo pipefail
+          # Only runs from the deploy branch produce change sets that are meant to be
+          # executed. Everything else is a test and gets its own prefix.
+          if [ "$GITHUB_REF" = "refs/heads/${DEPLOY_BRANCH}" ]; then
+            PREFIX="gha"; TEST=false
+          else
+            PREFIX="gha-test"; TEST=true
+          fi
+          CS="${PREFIX}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_SHA::7}"
+
+          # --param="changeset=NAME" makes the plugin create a change set and stop,
+          #     whatever CHANGE_SET_BOOLEAN says in the var file.
+          # --param="pruneAutomatic=false" switches off the prune plugin, which would delete
+          #     old layer versions outside the change set. Manual deploys still prune.
+          # --force skips the "artifacts unchanged" shortcut. Without it the plugin can
+          #     ask for a change set from a template that was never uploaded.
+          # --conceal keeps API key values out of the log.
+          npx --no-install sls deploy --stage "$STAGE" --force --conceal \
+            --param="changeset=${CS}" \
+            --param="pruneAutomatic=false"
+
+          # The state file is written by the run that created the change set, so the
+          # stack name always matches it. It also holds resolved secrets: read the two
+          # fields below and never print or upload it.
+          STATE=".serverless/serverless-state.json"
+          STACK="$(jq -r '.service.provider.stackName // "\(.service.service)-\(.service.provider.stage)"' "$STATE")"
+          if [ -z "$STACK" ] || [ "$STACK" = "null-null" ]; then
+            echo "::error::Could not resolve the stack name for ${SERVICE}."
+            exit 1
+          fi
+
+          {
+            echo "cs=$CS"
+            echo "stack=$STACK"
+            echo "test=$TEST"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Describe and analyze change set
+        if: github.event_name != 'pull_request'
+        id: analyze
+        env:
+          CS: ${{ steps.cs.outputs.cs }}
+          STACK: ${{ steps.cs.outputs.stack }}
+          TEST: ${{ steps.cs.outputs.test }}
+          AUTO_EXECUTE_VAR: ${{ vars.AUTO_EXECUTE_CHANGESETS }}
+        run: |
+          set -euo pipefail
+          mkdir -p plan-out
+          RAW="$RUNNER_TEMP/changeset.json"
+          RESULT="plan-out/${SERVICE}.result.json"
+          COMMITS="$RUNNER_TEMP/commits.tsv"
+
+          # The plugin returns before CloudFormation has finished building the change
+          # set. The waiter also exits non-zero for "no changes", so ignore its exit
+          # code and decide from the described status.
+          aws cloudformation wait change-set-create-complete \
+            --stack-name "$STACK" --change-set-name "$CS" || true
+          aws cloudformation describe-change-set \
+            --stack-name "$STACK" --change-set-name "$CS" --output json > "$RAW"
+
+          # A change set compares the whole service with the live stack, so it also holds
+          # changes from earlier pushes that nobody executed. List the commits since the
+          # stack was last updated, so the reviewer sees what else would be deployed.
+          : > "$COMMITS"
+          extra=()
+          updated="$(aws cloudformation describe-stacks --stack-name "$STACK" \
+                       --query 'Stacks[0].[LastUpdatedTime,CreationTime]' --output text 2>/dev/null \
+                     | awk '{ print ($1 == "None" || $1 == "") ? $2 : $1 }')" || updated=""
+          if [ -n "$updated" ] && since="$(date -u -d "$updated" '+%Y-%m-%dT%H:%M:%S+00:00' 2>/dev/null)"; then
+            mapfile -t shared < <(jq -r '.shared_paths[]' "$DEPLOY_CONFIG")
+            git log --first-parent --since="$since" --format='%h%x09%cI%x09%an%x09%s' \
+              -- "${SERVICE}/" "${shared[@]}" ':(exclude)*.md' > "$COMMITS" || : > "$COMMITS"
+            extra+=(--stack-updated "$(date -u -d "$updated" '+%Y-%m-%d %H:%M UTC')" --commits-file "$COMMITS")
+          else
+            echo "::notice::Could not read the last update time of ${STACK}. The commit list is left out."
+          fi
+          if [ "$TEST" = "true" ]; then extra+=(--test); fi
+
+          # Automatic execution needs all of: the switch is on, this is a run from dev, and no
+          # manual service changed in this run. A manual service (amplify-lambda today) is deployed
+          # by hand, and the services after it depend on it, so a person decides the order.
+          auto=off
+          if [ "$AUTO_EXECUTE_VAR" = "true" ] && [ "$TEST" != "true" ]; then
+            if [ -n "$MANUAL_SERVICES" ]; then
+              echo "::warning title=Automatic execution skipped::${MANUAL_SERVICES} is deployed by hand and was part of this run. Deploy it first, then execute these change sets from the AWS Console."
+            else
+              auto=on
+            fi
+          fi
+          extra+=(--auto-execute "$auto")
+          echo "auto=$auto" >> "$GITHUB_OUTPUT"
+
+          python3 .github/scripts/analyze_changeset.py analyze \
+            --changeset "$RAW" --service "$SERVICE" --config "$DEPLOY_CONFIG" \
+            --source-ref "$GITHUB_REF" "${extra[@]}" \
+            --result-out "$RESULT" --summary-out "$GITHUB_STEP_SUMMARY"
+
+          outcome="$(jq -r .outcome "$RESULT")"
+          flagged="$(jq -r '.destructive | length' "$RESULT")"
+          echo "outcome=$outcome" >> "$GITHUB_OUTPUT"
+          echo "decision=$(jq -r .decision "$RESULT")" >> "$GITHUB_OUTPUT"
+          if [ "$flagged" -gt 0 ]; then
+            echo "::warning title=${SERVICE} deletes or replaces resources::${flagged} resource(s) in change set ${CS} on ${STACK} will be deleted or replaced. See the job summary before executing."
+          fi
+
+      # Keep at most one pipeline change set of each kind per stack, so nobody executes
+      # a stale one. Runs from dev only delete gha-* change sets, test runs only delete
+      # gha-test-* ones, and change sets made by people are never touched.
+      - name: Clean up stale change sets
+        if: github.event_name != 'pull_request'
+        env:
+          CS: ${{ steps.cs.outputs.cs }}
+          STACK: ${{ steps.cs.outputs.stack }}
+          TEST: ${{ steps.cs.outputs.test }}
+          OUTCOME: ${{ steps.analyze.outputs.outcome }}
+        run: |
+          set -uo pipefail
+          delete() {
+            aws cloudformation delete-change-set --stack-name "$STACK" --change-set-name "$1" \
+              && echo "Deleted change set $1" \
+              || echo "::warning::Could not delete change set $1 on $STACK"
+          }
+          if [ "$OUTCOME" = "no_changes" ]; then delete "$CS"; fi
+          LIST="$RUNNER_TEMP/change-sets.json"
+          aws cloudformation list-change-sets --stack-name "$STACK" --output json > "$LIST" \
+            || { echo "::warning::Could not list change sets on $STACK"; exit 0; }
+          flags=()
+          if [ "$TEST" = "true" ]; then flags+=(--test); fi
+          stale="$(python3 .github/scripts/analyze_changeset.py stale --list "$LIST" --current "$CS" "${flags[@]}")" \
+            || { echo "::warning::Could not work out which change sets are stale on $STACK"; exit 0; }
+          for name in $stale; do delete "$name"; done
+
+      # A change set that cannot lose data: no delete or replacement of a resource that can hold
+      # data. Runs after the cleanup above, so it is the only gha-* change set left on the stack.
+      - name: Execute change set
+        if: >-
+          github.event_name != 'pull_request' &&
+          steps.analyze.outputs.auto == 'on' &&
+          steps.analyze.outputs.decision == 'execute'
+        env:
+          CS: ${{ steps.cs.outputs.cs }}
+          STACK: ${{ steps.cs.outputs.stack }}
+        run: |
+          set -uo pipefail
+          RESULT="plan-out/${SERVICE}.result.json"
+          mark() {
+            python3 .github/scripts/analyze_changeset.py mark-executed \
+              --result "$RESULT" --status "$1" --detail "${2:-}" --summary-out "$GITHUB_STEP_SUMMARY"
+          }
+          fail() {
+            mark failed "$1"
+            echo "::error title=${SERVICE} change set was not applied::$1. Stack ${STACK}, change set ${CS}."
+            exit 1
+          }
+
+          aws cloudformation execute-change-set --stack-name "$STACK" --change-set-name "$CS" \
+            || fail "CloudFormation refused to execute the change set"
+
+          # Blocks until the update finishes. Fails for any rollback or failure state, and gives
+          # up after one hour.
+          aws cloudformation wait stack-update-complete --stack-name "$STACK"
+          stack_status="$(aws cloudformation describe-stacks --stack-name "$STACK" \
+                            --query 'Stacks[0].StackStatus' --output text 2>/dev/null || echo UNKNOWN)"
+          exec_status="$(aws cloudformation describe-change-set --stack-name "$STACK" --change-set-name "$CS" \
+                            --query ExecutionStatus --output text 2>/dev/null || echo UNKNOWN)"
+
+          if [ "$stack_status" != "UPDATE_COMPLETE" ] || [ "$exec_status" != "EXECUTE_COMPLETE" ]; then
+            echo "::group::Failed stack events for ${STACK}"
+            aws cloudformation describe-stack-events --stack-name "$STACK" --max-items 100 \
+              --query "StackEvents[?contains(ResourceStatus, 'FAILED')].[Timestamp,LogicalResourceId,ResourceStatusReason]" \
+              --output text | head -20 || true
+            echo "::endgroup::"
+            fail "stack status ${stack_status}, change set status ${exec_status}. See the job log for the failed events"
+          fi
+          mark complete
+
+      # A change set that deletes or replaces something that can hold data is never executed here.
+      # The job FAILS on purpose: it stops the remaining services (they may depend on this one),
+      # and the red run keeps the next push diffing from the last successful run, so nothing is
+      # skipped for good. After a person executes the change set in the Console, use
+      # "Re-run failed jobs" on this run.
+      - name: Hold for manual review
+        if: >-
+          github.event_name != 'pull_request' &&
+          steps.analyze.outputs.auto == 'on' &&
+          steps.analyze.outputs.decision == 'manual'
+        env:
+          CS: ${{ steps.cs.outputs.cs }}
+          STACK: ${{ steps.cs.outputs.stack }}
+        run: |
+          echo "::error title=${SERVICE} held for manual review::Change set ${CS} on ${STACK} deletes or replaces a resource that can hold data. It was NOT executed. Review it in the AWS Console, execute it, then use Re-run failed jobs. The services after it did not run."
+          exit 1
+
+      # Uploaded even when the analysis failed, so the summary can show the reason.
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+        with:
+          name: plan-${{ matrix.service }}
+          path: plan-out/
+          if-no-files-found: ignore
+          retention-days: 7
+          overwrite: true
+
+  # ---------------------------------------------------------------------------
+  # 3. Summary: every change set of this run in one table, in execution order.
+  #    Runs even when a plan job failed, so partial results are still visible.
+  # ---------------------------------------------------------------------------
+  summary:
+    name: Review summary
+    needs: [detect, plan]
+    if: >-
+      !cancelled() &&
+      github.event_name != 'pull_request' &&
+      needs.detect.result == 'success' &&
+      needs.detect.outputs.services != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+
+      - uses: actions/download-artifact@v4
+        continue-on-error: true   # no artifacts exist when the first plan job failed
+        with:
+          pattern: plan-*
+          path: plan-out
+          merge-multiple: true
+
+      - name: Write review summary
+        env:
+          SERVICES: ${{ needs.detect.outputs.services }}
+        run: |
+          set -euo pipefail
+          mkdir -p plan-out
+          python3 .github/scripts/analyze_changeset.py overview \
+            --results-dir plan-out --order "$SERVICES" --summary-out "$GITHUB_STEP_SUMMARY"
