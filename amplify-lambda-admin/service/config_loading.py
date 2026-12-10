@@ -8,7 +8,7 @@ from pycommon.logger import getLogger
 
 logger = getLogger("admin")
 
-MAX_WORKERS = 12              # the slow load runs 9 tasks at once; none may queue behind another
+MAX_WORKERS = 12              # the slow load runs 7 tasks at once; none may queue behind another
 BATCH_GET_LIMIT = 100          # DynamoDB BatchGetItem accepts at most 100 keys per call
 MAX_BATCH_ATTEMPTS = 5
 

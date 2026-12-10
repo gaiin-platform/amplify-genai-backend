@@ -101,6 +101,17 @@ def test_slow_load_adds_the_live_parts_under_their_own_keys(stack):
     assert data["webSearchKey"] == {"isEnabled": True, "maskedKey": core.mask_api_key("sk-abcdefghijkl")}
 
 
+def test_slow_load_leaves_out_ops_and_openai_endpoints(stack, monkeypatch):
+    called = []
+    monkeypatch.setattr(core, "get_all_op", lambda t: called.append("ops") or {"success": True, "data": []})
+    monkeypatch.setattr(core, "get_secret", lambda n, r: called.append(n) or {"s": n})
+    monkeypatch.setattr(core, "secret_name_map", {**core.secret_name_map, core.AdminConfigTypes.OPENAI_ENDPOINTS: "openai-secret"})
+    data = call("0")["data"]
+    assert "ops" not in data and "openaiEndpoints" not in data
+    assert "ops" not in called and "openai-secret" not in called
+    assert {"applicationVariables", "applicationSecrets", "supportedModels", "assistantAdminGroups"} <= set(data)
+
+
 def test_slow_load_never_runs_the_lookups_for_a_non_admin(stack):
     calls, _ = stack
     assert call("0", user="evil@x.edu") == {"success": False, "message": "User is not an authorized admin"}

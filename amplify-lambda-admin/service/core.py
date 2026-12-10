@@ -1214,13 +1214,18 @@ def get_configs(event, context, current_user, name, data):
         # The admin check runs side by side with the reads (its first database call is slow on a fresh container), but a
         # secret is only read once the check has passed. The three service calls carry the caller's own token and are
         # authorized by those services themselves.
+        # NOT LOADED FOR NOW: OPENAI_ENDPOINTS (secret) and OPS (service call). The new admin panel never reads either;
+        # only the classic AdminUI does (its Ops and OpenAI Endpoints tabs come up empty). Re-enable by restoring the
+        # two commented lines below plus OPS in the results loop.
+        loaded_secrets = {config_type: name for config_type, name in secret_name_map.items()
+                          if config_type != AdminConfigTypes.OPENAI_ENDPOINTS}
         check_task, gated, is_admin = admin_gate(lambda: authorized_admin(current_user))
         tasks = {"authorized_admin": check_task}
         tasks.update({config_type: gated(lambda name=secret_name: get_secret(name, region_name))
-                      for config_type, secret_name in secret_name_map.items()})
+                      for config_type, secret_name in loaded_secrets.items()})
         tasks[AdminConfigTypes.AVAILABLE_MODELS] = lambda: get_supported_models(token)
         tasks[AdminConfigTypes.AST_ADMIN_GROUPS] = lambda: get_all_ast_admin_groups(token)
-        tasks[AdminConfigTypes.OPS] = lambda: get_all_op(token)
+        # tasks[AdminConfigTypes.OPS] = lambda: get_all_op(token)
         # Live look-ups (SNS, SSM) for two tabs; kept out of the fast load. Each reads its own saved row.
         tasks[AdminConfigTypes.CRITICAL_ERRORS_STATUS] = gated(lambda: _critical_errors_status(_stored_config(AdminConfigTypes.CRITICAL_ERRORS)))
         tasks[AdminConfigTypes.WEB_SEARCH_KEY] = gated(lambda: _web_search_key_status(_stored_config(AdminConfigTypes.WEB_SEARCH_CONFIG)))
@@ -1229,7 +1234,7 @@ def get_configs(event, context, current_user, name, data):
         if not is_admin():
             return {"success": False, "message": "User is not an authorized admin"}
 
-        for config_type in secret_name_map:
+        for config_type in loaded_secrets:
             secret_value, error = results[config_type]
             if error:
                 logger.error("Error retrieving %s: %s", config_type.value, str(error))
@@ -1242,7 +1247,7 @@ def get_configs(event, context, current_user, name, data):
                 logger.error("Error retrieving %s: %s", config_type.value, str(error))
             configurations[config_type.value] = None if error else value
 
-        for config_type in (AdminConfigTypes.AVAILABLE_MODELS, AdminConfigTypes.AST_ADMIN_GROUPS, AdminConfigTypes.OPS):
+        for config_type in (AdminConfigTypes.AVAILABLE_MODELS, AdminConfigTypes.AST_ADMIN_GROUPS):  # , AdminConfigTypes.OPS
             result, error = results[config_type]
             if error:
                 logger.error("Error retrieving %s: %s", config_type.value, str(error))
