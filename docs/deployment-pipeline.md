@@ -203,7 +203,7 @@ If any of these appear and you do not understand why, do not approve the run.
 | Environment `development-pr-admin` | GitHub repo settings | Used by pull requests from repository admins. **No reviewers.** Deployment branches: `dev` only (the ref that `pull_request_target` runs on). Same read-only role, region and var-file secret as `development-pr` |
 | Variable `AWS_IAM_ROLE_ARN` | Each Environment | Role assumed through GitHub OIDC |
 | Variable `AWS_REGION` | Each Environment | `us-east-1` |
-| Variable `AUTO_EXECUTE_CHANGESETS` | `development` only | `true` turns automatic execution on. Leave it unset until the role below is ready |
+| Variable `AUTO_EXECUTE_CHANGESETS` | `development` only | `true` turns automatic execution on. Leave it unset until the role below is ready. It must be a **Variable**, not a Secret: the workflow reads `vars.AUTO_EXECUTE_CHANGESETS`, and warns when it finds a secret of that name instead |
 | Secret `DEV_VAR_YML_B64` | Each Environment | `base64 < var/dev-var.yml`. The workflow rebuilds the file at runtime and never prints it |
 
 **Role for `development`.** Trusted only by `repo:gaiin-platform/amplify-genai-backend:environment:development`.
