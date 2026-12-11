@@ -311,6 +311,19 @@ class ChatCompletionsHandlerTests(unittest.TestCase):
         self.assertEqual(response["statusCode"], 404)
         self.assertEqual(body["error"]["message"], "model not found")
 
+    def test_inaccessible_assistant_is_a_404_not_an_empty_response(self):
+        # A System ID key calling an assistant owned by its creator: the existence pre-check passes,
+        # the JS router then rejects it. This used to surface as 502 empty_response.
+        message = "Provided Assistant ID is invalid or user does not have access to this assistant."
+        for failure in (f"Request failed with status 404: {message}", message):
+            with self.subTest(failure=failure):
+                self.chat_streaming.side_effect = Exception(failure)
+                response, body = self.call(self.valid(assistantId="astp/someone-elses"))
+                self.assertEqual(response["statusCode"], 404)
+                self.assertEqual(body["error"], {
+                    "message": message, "type": "invalid_request_error",
+                    "param": "assistantId", "code": "invalid_value"})
+
     def test_empty_model_output_is_502_not_a_blank_success(self):
         self.chat_streaming.side_effect = feed({"d": "  "})
         response, body = self.call(self.valid())

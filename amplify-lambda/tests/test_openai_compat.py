@@ -348,6 +348,22 @@ class ResponseTests(unittest.TestCase):
         err = oc.upstream_error(Exception("stream said error"))
         self.assertEqual((err.status_code, err.error_type), (502, "api_error"))
 
+    def test_inaccessible_assistant_maps_to_404_invalid_value(self):
+        message = "Provided Assistant ID is invalid or user does not have access to this assistant."
+        for text in (message, f"Request failed with status 404: {message}"):
+            with self.subTest(text=text):
+                err = oc.upstream_error(Exception(text))
+                self.assertEqual((err.status_code, err.param, err.code), (404, "assistantId", "invalid_value"))
+                self.assertEqual(err.message, message)
+                self.assertEqual(err.error_type, "invalid_request_error")
+        layered = "Provided Layered Assistant ID is invalid, inaccessible, or could not be routed."
+        err = oc.upstream_error(Exception(f"Request failed with status 404: {layered}"))
+        self.assertEqual((err.status_code, err.param, err.message), (404, "assistantId", layered))
+
+    def test_assistant_error_with_server_status_is_still_a_502(self):
+        err = oc.upstream_error(Exception("Request failed with status 500: Provided Assistant ID is invalid"))
+        self.assertEqual((err.status_code, err.param), (502, None))
+
 
 class FinalizeTests(unittest.TestCase):
     def body(self, response):

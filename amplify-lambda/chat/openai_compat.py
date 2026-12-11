@@ -679,6 +679,12 @@ _UPSTREAM_STATUS = re.compile(r"^Request failed with status (\d+):\s*(.*)$", re.
 _MODEL_NOT_AVAILABLE = re.compile(r"^Invalid model: (Model '.*' not available for this user)\s*$", re.DOTALL)
 
 
+# The JS router rejects an assistant the caller cannot use with one of these messages (the
+# ``/assistant/validate/assistant_id`` pre-check only proves the assistant exists, not that this
+# key may use it, e.g. a private assistant called with a System ID key).
+_ASSISTANT_NOT_ACCESSIBLE = re.compile(r"^Provided (?:Layered )?Assistant ID is invalid", re.IGNORECASE)
+
+
 def upstream_error(exc):
     """Map an exception from the chat pipeline to an OpenAIRequestError."""
     text = str(exc) or exc.__class__.__name__
@@ -689,9 +695,14 @@ def upstream_error(exc):
     if match:
         status, detail = int(match.group(1)), match.group(2) or text
         if status in (400, 401, 403, 404, 429):
+            if _ASSISTANT_NOT_ACCESSIBLE.match(detail):
+                return OpenAIRequestError(detail, param="assistantId", code="invalid_value", status_code=status)
             code = "rate_limit_exceeded" if status == 429 else None
             return OpenAIRequestError(detail, code=code, status_code=status)
-        text = detail
+        return OpenAIRequestError(detail, code="upstream_error", status_code=502, error_type="api_error")
+    if _ASSISTANT_NOT_ACCESSIBLE.match(text):
+        # No status in the message: a pycommon that does not report the stream error's status yet.
+        return OpenAIRequestError(text, param="assistantId", code="invalid_value", status_code=404)
     return OpenAIRequestError(text, code="upstream_error", status_code=502, error_type="api_error")
 
 
