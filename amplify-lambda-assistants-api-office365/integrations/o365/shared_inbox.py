@@ -124,7 +124,7 @@ def list_shared_mailbox_messages(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/users/{mailbox_email}/mailFolders/{folder_id}/messages"
+        url = f"{GRAPH_ENDPOINT}/users/{mailbox_email}/mailFolders/{encode_path_id(folder_id)}/messages"
 
         base_select = "id,subject,from,toRecipients,ccRecipients,receivedDateTime,hasAttachments,importance,isDraft,isRead,conversationId,bodyPreview"
         select_fields = f"{base_select},body" if include_body else base_select
@@ -479,7 +479,7 @@ def list_shared_mailbox_folders(
 
         def _recurse_children(folder_id: str, result: List[Dict]) -> None:
             """Recursively fetch and append all child folders for a given folder ID."""
-            child_url = f"{GRAPH_ENDPOINT}/users/{mailbox_email}/mailFolders/{folder_id}/childFolders"
+            child_url = f"{GRAPH_ENDPOINT}/users/{mailbox_email}/mailFolders/{encode_path_id(folder_id)}/childFolders"
             children = _fetch_folders(child_url)
             for child in children:
                 result.append(_extract_folder(child))

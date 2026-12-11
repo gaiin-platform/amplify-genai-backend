@@ -2,6 +2,7 @@ import json
 import requests
 from typing import Dict, List, Union, Optional, Any
 from integrations.oauth import get_ms_graph_session
+from integrations.o365.graph_path import encode_path_id
 
 integration_name = "microsoft_excel"
 GRAPH_ENDPOINT = "https://graph.microsoft.com/v1.0"
@@ -68,7 +69,7 @@ def list_worksheets(current_user: str, item_id: str, access_token: str) -> List[
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/drive/items/{item_id}/workbook/worksheets"
+        url = f"{GRAPH_ENDPOINT}/me/drive/items/{encode_path_id(item_id)}/workbook/worksheets"
         response = session.get(url)
 
         if not response.ok:
@@ -103,10 +104,10 @@ def list_tables(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        base_url = f"{GRAPH_ENDPOINT}/me/drive/items/{item_id}/workbook"
+        base_url = f"{GRAPH_ENDPOINT}/me/drive/items/{encode_path_id(item_id)}/workbook"
 
         if worksheet_name:
-            url = f"{base_url}/worksheets/{worksheet_name}/tables"
+            url = f"{base_url}/worksheets/{encode_path_id(worksheet_name)}/tables"
         else:
             url = f"{base_url}/tables"
 
@@ -146,7 +147,7 @@ def add_row_to_table(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/drive/items/{item_id}/workbook/tables/{table_name}/rows/add"
+        url = f"{GRAPH_ENDPOINT}/me/drive/items/{encode_path_id(item_id)}/workbook/tables/{encode_path_id(table_name)}/rows/add"
 
         # Validate row_values
         if not isinstance(row_values, list):
@@ -196,7 +197,7 @@ def read_range(
             raise RangeError(f"Invalid range address format: {address}")
 
         url = (
-            f"{GRAPH_ENDPOINT}/me/drive/items/{item_id}/workbook/worksheets/{worksheet_name}"
+            f"{GRAPH_ENDPOINT}/me/drive/items/{encode_path_id(item_id)}/workbook/worksheets/{encode_path_id(worksheet_name)}"
             f"/range(address='{address}')"
         )
 
@@ -244,7 +245,7 @@ def update_range(
             raise RangeError(f"Invalid range address format: {address}")
 
         url = (
-            f"{GRAPH_ENDPOINT}/me/drive/items/{item_id}/workbook/worksheets/{worksheet_name}"
+            f"{GRAPH_ENDPOINT}/me/drive/items/{encode_path_id(item_id)}/workbook/worksheets/{encode_path_id(worksheet_name)}"
             f"/range(address='{address}')"
         )
 
@@ -308,7 +309,7 @@ def get_worksheet(
     """Retrieves details of a specific worksheet."""
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/drive/items/{item_id}/workbook/worksheets/{worksheet_name}"
+        url = f"{GRAPH_ENDPOINT}/me/drive/items/{encode_path_id(item_id)}/workbook/worksheets/{encode_path_id(worksheet_name)}"
         response = session.get(url)
         if not response.ok:
             handle_graph_error(response)
@@ -323,7 +324,7 @@ def create_worksheet(
     """Creates a new worksheet in the workbook."""
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/drive/items/{item_id}/workbook/worksheets/add"
+        url = f"{GRAPH_ENDPOINT}/me/drive/items/{encode_path_id(item_id)}/workbook/worksheets/add"
         body = {"name": name}
         response = session.post(url, json=body)
         if not response.ok:
@@ -339,7 +340,7 @@ def delete_worksheet(
     """Deletes a worksheet from the workbook."""
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/drive/items/{item_id}/workbook/worksheets/{worksheet_name}"
+        url = f"{GRAPH_ENDPOINT}/me/drive/items/{encode_path_id(item_id)}/workbook/worksheets/{encode_path_id(worksheet_name)}"
         response = session.delete(url)
         if response.status_code == 204:
             return {"status": "deleted", "worksheet_name": worksheet_name}
@@ -369,7 +370,7 @@ def create_table(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/drive/items/{item_id}/workbook/worksheets/{worksheet_name}/tables/add"
+        url = f"{GRAPH_ENDPOINT}/me/drive/items/{encode_path_id(item_id)}/workbook/worksheets/{encode_path_id(worksheet_name)}/tables/add"
         body = {"address": address, "hasHeaders": has_headers}
         response = session.post(url, json=body)
         if not response.ok:
@@ -385,7 +386,7 @@ def delete_table(
     """Deletes an existing table from the workbook."""
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/drive/items/{item_id}/workbook/tables/{table_id}"
+        url = f"{GRAPH_ENDPOINT}/me/drive/items/{encode_path_id(item_id)}/workbook/tables/{encode_path_id(table_id)}"
         response = session.delete(url)
         if response.status_code == 204:
             return {"status": "deleted", "table_id": table_id}
@@ -400,7 +401,7 @@ def get_table_range(
     """Retrieves the range of a specified table."""
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/drive/items/{item_id}/workbook/tables/{table_id}/range"
+        url = f"{GRAPH_ENDPOINT}/me/drive/items/{encode_path_id(item_id)}/workbook/tables/{encode_path_id(table_id)}/range"
         response = session.get(url)
         if not response.ok:
             handle_graph_error(response)
@@ -415,7 +416,7 @@ def list_charts(
     """Lists all charts in a specified worksheet."""
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/drive/items/{item_id}/workbook/worksheets/{worksheet_name}/charts"
+        url = f"{GRAPH_ENDPOINT}/me/drive/items/{encode_path_id(item_id)}/workbook/worksheets/{encode_path_id(worksheet_name)}/charts"
         response = session.get(url)
         if not response.ok:
             handle_graph_error(response)
@@ -430,7 +431,7 @@ def get_chart(
     """Retrieves details of a specified chart."""
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/drive/items/{item_id}/workbook/worksheets/{worksheet_name}/charts/{chart_name}"
+        url = f"{GRAPH_ENDPOINT}/me/drive/items/{encode_path_id(item_id)}/workbook/worksheets/{encode_path_id(worksheet_name)}/charts/{encode_path_id(chart_name)}"
         response = session.get(url)
         if not response.ok:
             handle_graph_error(response)
@@ -462,7 +463,7 @@ def create_chart(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/drive/items/{item_id}/workbook/worksheets/{worksheet_name}/charts/add"
+        url = f"{GRAPH_ENDPOINT}/me/drive/items/{encode_path_id(item_id)}/workbook/worksheets/{encode_path_id(worksheet_name)}/charts/add"
         body = {
             "type": chart_type,
             "sourceData": source_range,
@@ -484,7 +485,7 @@ def delete_chart(
     """Deletes a specified chart from a worksheet."""
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/drive/items/{item_id}/workbook/worksheets/{worksheet_name}/charts/{chart_name}"
+        url = f"{GRAPH_ENDPOINT}/me/drive/items/{encode_path_id(item_id)}/workbook/worksheets/{encode_path_id(worksheet_name)}/charts/{encode_path_id(chart_name)}"
         response = session.delete(url)
         if response.status_code == 204:
             return {"status": "deleted", "chart_name": chart_name}

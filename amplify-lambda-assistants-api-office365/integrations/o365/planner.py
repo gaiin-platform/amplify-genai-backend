@@ -4,6 +4,7 @@ from typing import Dict, List, Optional, Union
 from datetime import datetime
 from urllib.parse import quote
 from integrations.oauth import get_ms_graph_session
+from integrations.o365.graph_path import encode_path_id
 
 # Planner tasks revolve around plans (which belong to Microsoft 365 Groups),
 # and buckets (a way to categorize tasks). The ETag is crucial for updates/deletes
@@ -86,7 +87,7 @@ def list_plans_in_group(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/groups/{group_id}/planner/plans"
+        url = f"{GRAPH_ENDPOINT}/groups/{encode_path_id(group_id)}/planner/plans"
         response = session.get(url)
 
         if not response.ok:
@@ -118,7 +119,7 @@ def list_buckets_in_plan(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/planner/plans/{plan_id}/buckets"
+        url = f"{GRAPH_ENDPOINT}/planner/plans/{encode_path_id(plan_id)}/buckets"
         response = session.get(url)
 
         if not response.ok:
@@ -154,7 +155,7 @@ def list_tasks_in_plan(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/planner/plans/{plan_id}/tasks"
+        url = f"{GRAPH_ENDPOINT}/planner/plans/{encode_path_id(plan_id)}/tasks"
         response = session.get(url)
 
         if not response.ok:
@@ -272,7 +273,7 @@ def update_task(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/planner/tasks/{task_id}"
+        url = f"{GRAPH_ENDPOINT}/planner/tasks/{encode_path_id(task_id)}"
 
         headers = {"If-Match": e_tag}
 
@@ -322,7 +323,7 @@ def delete_task(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/planner/tasks/{task_id}"
+        url = f"{GRAPH_ENDPOINT}/planner/tasks/{encode_path_id(task_id)}"
 
         headers = {"If-Match": e_tag}
 

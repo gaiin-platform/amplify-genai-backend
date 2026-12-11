@@ -2,6 +2,7 @@ import json
 import requests
 from typing import Dict, List, Optional
 from integrations.oauth import get_ms_graph_session
+from integrations.o365.graph_path import encode_path_id
 
 integration_name = "microsoft_contacts"
 GRAPH_ENDPOINT = "https://graph.microsoft.com/v1.0"
@@ -91,7 +92,7 @@ def get_contact_details(current_user: str, contact_id: str, access_token: str) -
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/contacts/{contact_id}"
+        url = f"{GRAPH_ENDPOINT}/me/contacts/{encode_path_id(contact_id)}"
         response = session.get(url)
 
         if not response.ok:
@@ -174,7 +175,7 @@ def delete_contact(current_user: str, contact_id: str, access_token: str) -> Dic
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/contacts/{contact_id}"
+        url = f"{GRAPH_ENDPOINT}/me/contacts/{encode_path_id(contact_id)}"
         response = session.delete(url)
 
         if response.status_code == 204:
