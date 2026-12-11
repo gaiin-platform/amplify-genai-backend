@@ -4,6 +4,7 @@ import base64
 import re
 from typing import Dict, Any
 from events.event_handler import MessageHandler, SPECIALIZED_EMAILS
+from events.calendar_event_shape import build_existing_event
 from events.ses_message_functions import (
     extract_email_body_and_attachments,
     lookup_username_from_email,
@@ -1404,13 +1405,7 @@ Is this a meeting/scheduling request?"""
                         if _ev_list:
                             # Use the first (closest) matching event
                             _ev = _ev_list[0]
-                            existing_event = {
-                                'event_id': _ev.get('id') or _ev.get('event_id'),
-                                'subject':  _ev.get('subject') or _ev.get('title', ''),
-                                'start':    (_ev.get('start') or {}).get('dateTime') or _ev.get('start_time', ''),
-                                'end':      (_ev.get('end')   or {}).get('dateTime') or _ev.get('end_time',   ''),
-                                'location': (_ev.get('location') or {}).get('displayName') or _ev.get('location', ''),
-                            }
+                            existing_event = build_existing_event(_ev)
                             logger.info("   ✅ Found existing event: id=%s, subject=%s, start=%s",
                                         existing_event['event_id'], existing_event['subject'], existing_event['start'])
                         else:
@@ -1418,7 +1413,9 @@ Is this a meeting/scheduling request?"""
                     else:
                         logger.warning("   ⚠️ get_events_between_dates HTTP %d", _ev_response.status_code)
                 except Exception as _ev_err:
-                    logger.warning("   ⚠️ Existing event lookup failed (non-critical): %s", _ev_err)
+                    logger.warning("   ⚠️ Existing event lookup failed for intent=%s, current_event_time=%s; "
+                                   "continuing without an existing event: %s: %s",
+                                   intent, _current_event_time, type(_ev_err).__name__, _ev_err, exc_info=True)
             else:
                 logger.info("   ⏭️ Step 2.55: Skipping existing event lookup (intent=%s, current_event_time=%s)",
                             intent, _current_event_time or 'none')
