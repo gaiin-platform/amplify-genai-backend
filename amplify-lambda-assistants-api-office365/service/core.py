@@ -170,6 +170,7 @@ from integrations.o365.shared_inbox import (
     search_shared_mailbox_messages,
     list_shared_mailbox_folders,
     create_shared_mailbox_draft,
+    update_shared_mailbox_draft,
     delete_shared_mailbox_draft,
     add_shared_mailbox_draft_attachment,
     move_shared_mailbox_message,
@@ -4391,6 +4392,78 @@ def create_shared_mailbox_draft_handler(current_user, data):
         bcc_recipients=None,
         importance="normal",
         content_type="text",
+    )(current_user, data)
+
+
+@api_tool(
+    path="/microsoft/integrations/update_shared_mailbox_draft",
+    tags=["default", "integration", "microsoft_exchange", "microsoft_exchange_write"],
+    name="microsoftUpdateSharedMailboxDraft",
+    description="Edits an existing draft email message in a shared Exchange mailbox. Only the fields you supply are changed; "
+    "omitted fields are left as they are, and an empty list for a recipient field clears it. Refuses to edit a message that is not a draft. "
+    "A new body replaces the entire body. For a reply draft this includes the quoted original message, "
+    "so first read the draft with microsoftGetSharedMailboxMessage and include the quoted text in the new body if it should be kept.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "mailbox_email": {
+                "type": "string",
+                "description": "Email address of the shared mailbox (e.g. support@example.com)",
+            },
+            "draft_id": {
+                "type": "string",
+                "description": "Graph API message ID of the draft to edit (required)",
+            },
+            "subject": {
+                "type": "string",
+                "description": "New subject (optional)",
+            },
+            "body": {
+                "type": "string",
+                "description": "New body content, replacing the whole existing body (optional)",
+            },
+            "content_type": {
+                "type": "string",
+                "enum": ["text", "html"],
+                "default": "html",
+                "description": "Content type of body (text or html) (optional, defaults to html)",
+            },
+            "to_recipients": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "New list of recipient email addresses; an empty list clears the field (optional)",
+            },
+            "cc_recipients": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "New list of CC email addresses; an empty list clears the field (optional)",
+            },
+            "bcc_recipients": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "New list of BCC email addresses; an empty list clears the field (optional)",
+            },
+            "importance": {
+                "type": "string",
+                "enum": ["low", "normal", "high"],
+                "description": "New importance (optional)",
+            },
+        },
+        "required": ["mailbox_email", "draft_id"],
+    },
+)
+def update_shared_mailbox_draft_handler(current_user, data):
+    return common_handler(
+        update_shared_mailbox_draft,
+        mailbox_email=None,
+        draft_id=None,
+        subject=None,
+        body=None,
+        content_type="html",
+        to_recipients=None,
+        cc_recipients=None,
+        bcc_recipients=None,
+        importance=None,
     )(current_user, data)
 
 
