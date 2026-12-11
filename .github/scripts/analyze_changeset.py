@@ -10,6 +10,7 @@ and tested against saved JSON files (see tests/samples/):
 Commands:
   analyze        One change set -> Markdown for the job summary plus a small result JSON.
   mark-executed  Record in that result JSON whether the change set was executed.
+  execution-verdict  Decide from stack and change set state whether an execution succeeded.
   overview       All result JSON files of a run -> one table in execution order.
   stale          list-change-sets JSON -> names of older pipeline change sets to delete.
 
@@ -538,6 +539,34 @@ def render_overview(order: list[str], results: dict[str, dict]) -> str:
     return "\n".join(lines)
 
 
+def execution_verdict(
+    stack_status: str,
+    change_set_state: str,
+    updated_before: str = "",
+    updated_after: str = "",
+) -> tuple[bool, str]:
+    """Did executing a change set work?
+
+    CloudFormation removes a change set once it has been executed, so describing it afterwards
+    normally fails with ChangeSetNotFound. The stack is the source of truth: it must be
+    UPDATE_COMPLETE. The change set is then either still reported as EXECUTE_COMPLETE, or it is
+    gone (change_set_state "NOT_FOUND"), and in that case the stack's last update time must have
+    moved, which shows that this execution (and not an earlier one) produced the stack status.
+
+    change_set_state is the change set's ExecutionStatus, "NOT_FOUND" when describe-change-set
+    reported ChangeSetNotFound, or "UNKNOWN" for any other failure to read it.
+    """
+    if stack_status != "UPDATE_COMPLETE":
+        return False, f"stack status {stack_status or 'UNKNOWN'}"
+    if change_set_state == "EXECUTE_COMPLETE":
+        return True, "stack updated"
+    if change_set_state == "NOT_FOUND":
+        if updated_after and updated_after != updated_before:
+            return True, "stack updated (the executed change set is removed by CloudFormation)"
+        return False, "change set is gone but the stack's last update time did not change"
+    return False, f"change set status {change_set_state or 'UNKNOWN'}"
+
+
 def select_stale(names: list[str], current: str, is_test: bool) -> list[str]:
     """Older pipeline change sets that this run may delete.
 
@@ -588,6 +617,13 @@ def main(argv: list[str] | None = None) -> int:
     done.add_argument("--detail", default="", help="short reason, shown in the overview")
     done.add_argument("--summary-out", help="append a line to this Markdown file (default: stdout)")
 
+    verdict = commands.add_parser("execution-verdict", help="decide whether an execution succeeded")
+    verdict.add_argument("--stack-status", required=True)
+    verdict.add_argument("--change-set", required=True,
+                         help="ExecutionStatus of the change set, NOT_FOUND, or UNKNOWN")
+    verdict.add_argument("--updated-before", default="", help="stack LastUpdatedTime before executing")
+    verdict.add_argument("--updated-after", default="", help="stack LastUpdatedTime after the wait")
+
     many = commands.add_parser("overview", help="summarize all results of a run")
     many.add_argument("--results-dir", required=True, help="folder with <service>.result.json files")
     many.add_argument("--order", required=True, help="JSON list of services in execution order")
@@ -628,6 +664,11 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 1
         return 0
+
+    if args.command == "execution-verdict":
+        ok, detail = execution_verdict(args.stack_status, args.change_set, args.updated_before, args.updated_after)
+        print(detail)
+        return 0 if ok else 1
 
     if args.command == "mark-executed":
         with open(args.result, encoding="utf-8") as handle:

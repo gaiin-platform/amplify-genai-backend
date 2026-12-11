@@ -684,5 +684,59 @@ class MarkExecuted(unittest.TestCase):
             self.assertIn("ROLLBACK", text)
 
 
+class ExecutionVerdict(unittest.TestCase):
+    """CloudFormation removes a change set after executing it, so the stack decides."""
+
+    def verdict(self, stack, change_set, before="2026-12-11T20:00:00", after="2026-12-11T20:55:18"):
+        return ac.execution_verdict(stack, change_set, before, after)
+
+    def test_executed_change_set_that_is_already_gone_is_a_success(self):
+        ok, detail = self.verdict("UPDATE_COMPLETE", "NOT_FOUND")
+        self.assertTrue(ok, detail)
+
+    def test_change_set_still_reported_complete_is_a_success(self):
+        self.assertTrue(self.verdict("UPDATE_COMPLETE", "EXECUTE_COMPLETE")[0])
+
+    def test_first_update_of_a_stack_with_no_previous_update_time(self):
+        self.assertTrue(self.verdict("UPDATE_COMPLETE", "NOT_FOUND", before="None", after="2026-12-11T20:55:18")[0])
+
+    def test_gone_change_set_with_an_unchanged_update_time_is_not_proof(self):
+        ok, detail = self.verdict("UPDATE_COMPLETE", "NOT_FOUND", before="2026-12-11T20:55:18", after="2026-12-11T20:55:18")
+        self.assertFalse(ok)
+        self.assertIn("did not change", detail)
+
+    def test_missing_update_time_after_is_not_proof(self):
+        self.assertFalse(self.verdict("UPDATE_COMPLETE", "NOT_FOUND", after="")[0])
+
+    def test_rollback_is_a_failure_even_when_the_change_set_is_gone(self):
+        ok, detail = self.verdict("UPDATE_ROLLBACK_COMPLETE", "NOT_FOUND")
+        self.assertFalse(ok)
+        self.assertIn("UPDATE_ROLLBACK_COMPLETE", detail)
+
+    def test_unreadable_change_set_state_is_a_failure(self):
+        self.assertFalse(self.verdict("UPDATE_COMPLETE", "UNKNOWN")[0])
+        self.assertFalse(self.verdict("UPDATE_COMPLETE", "EXECUTE_FAILED")[0])
+        self.assertFalse(self.verdict("UPDATE_COMPLETE", "AVAILABLE")[0])
+
+    def test_empty_stack_status_is_a_failure(self):
+        self.assertFalse(self.verdict("", "NOT_FOUND")[0])
+
+    def call(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = ac.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_cli_exit_codes_and_message(self):
+        base = ["execution-verdict", "--stack-status", "UPDATE_COMPLETE", "--change-set", "NOT_FOUND",
+                "--updated-before", "a"]
+        code, out, _ = self.call(base + ["--updated-after", "b"])
+        self.assertEqual(code, 0)
+        self.assertIn("stack updated", out)
+        code, out, _ = self.call(base + ["--updated-after", "a"])
+        self.assertEqual(code, 1)
+        self.assertIn("did not change", out)
+
+
 if __name__ == "__main__":
     unittest.main()
