@@ -511,16 +511,19 @@ jobs:
 
           # Blocks until the update finishes. Fails for any rollback or failure state, and gives
           # up after one hour.
-          aws cloudformation wait stack-update-complete --stack-name "$STACK"
+          # GitHub runs this step with `bash -e`, which `set -uo pipefail` does not undo. Any command
+          # whose failure is an expected answer is therefore guarded with `||`, so the verdict
+          # below can report it instead of the step dying silently with the AWS exit code.
+          aws cloudformation wait stack-update-complete --stack-name "$STACK" || true
           stack_status="$(aws cloudformation describe-stacks --stack-name "$STACK" \
                             --query 'Stacks[0].StackStatus' --output text 2>/dev/null || echo UNKNOWN)"
           updated_after="$(aws cloudformation describe-stacks --stack-name "$STACK" \
                              --query 'Stacks[0].LastUpdatedTime' --output text 2>/dev/null || echo "")"
 
           # After an execution the change set is normally gone (ChangeSetNotFound). That is not a failure.
+          cs_rc=0
           cs_out="$(aws cloudformation describe-change-set --stack-name "$STACK" --change-set-name "$CS" \
-                      --query ExecutionStatus --output text 2>&1)"
-          cs_rc=$?
+                      --query ExecutionStatus --output text 2>&1)" || cs_rc=$?
           if [ "$cs_rc" -eq 0 ]; then
             exec_status="$cs_out"
           elif printf '%s' "$cs_out" | grep -q "ChangeSetNotFound"; then
