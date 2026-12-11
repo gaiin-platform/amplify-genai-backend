@@ -4,6 +4,7 @@ import os
 import requests
 import boto3
 from .integrationsList import integrations_list
+from .graph_http import GraphSession
 from pycommon.api.secrets import get_secret_parameter
 from pycommon.api.auth_admin import verify_user_as_admin
 from auth.oauth_encryption import decrypt_oauth_data
@@ -166,7 +167,7 @@ def get_ms_graph_session(current_user, integration, access_token):
             f"Missing access_token for {integration} user {current_user}"
         )
 
-    session = requests.Session()
+    session = GraphSession()
     session.headers.update(
         {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
     )
