@@ -14,6 +14,7 @@ import { combineMessages } from "./combineMessages.js";
 import { addCachePoints, isCachePointRejection } from "./promptCache.js";
 import { shouldRetryBedrockStream, BEDROCK_RETRY_DELAY_MS, MAX_BEDROCK_STREAM_RETRIES } from "./transientErrors.js";
 import { clampToolSchemaLimits } from "./toolSchema.js";
+import { sanitizeOutputConfig } from "./outputConfig.js";
 
 // Re-exported for callers/tests that import it from here.
 export { combineMessages };
@@ -433,54 +434,6 @@ export const chatBedrock = async (chatBody, writable, abortSignal = chatBody.abo
     }
 }
 
-
-/**
- * Recursively ensures all JSON Schema objects have additionalProperties: false,
- * and that any schema values that were JSON-encoded strings are parsed into objects.
- * Bedrock requires both of these for structured output validation.
- */
-function enforceAdditionalPropertiesFalse(schema) {
-    if (!schema || typeof schema !== 'object') return schema;
-    if (Array.isArray(schema)) return schema.map(enforceAdditionalPropertiesFalse);
-
-    const result = {};
-    for (const [key, value] of Object.entries(schema)) {
-        result[key] = enforceAdditionalPropertiesFalse(value);
-    }
-
-    if (result.type === 'object') {
-        result.additionalProperties = false;
-    }
-    return result;
-}
-
-function sanitizeOutputConfig(outputConfig) {
-    if (!outputConfig) return outputConfig;
-
-    try {
-        const config = JSON.parse(JSON.stringify(outputConfig)); // deep clone
-
-        const jsonSchema = config?.textFormat?.type?.json_schema?.structure?.jsonSchema;
-        if (jsonSchema) {
-            // schema may have been serialized as a JSON string — parse it first
-            if (typeof jsonSchema.schema === 'string') {
-                try {
-                    jsonSchema.schema = JSON.parse(jsonSchema.schema);
-                } catch (e) {
-                    logger.warn('[Bedrock] outputConfig jsonSchema.schema was a string but failed to parse:', e.message);
-                }
-            }
-            // Recursively inject additionalProperties: false on all object types
-            if (jsonSchema.schema && typeof jsonSchema.schema === 'object') {
-                jsonSchema.schema = enforceAdditionalPropertiesFalse(jsonSchema.schema);
-            }
-        }
-        return config;
-    } catch (e) {
-        logger.warn('[Bedrock] Failed to sanitize outputConfig, using original:', e.message);
-        return outputConfig;
-    }
-}
 
 async function sanitizeMessages(messages, imageSources, model, responseStream) {
     if (!messages) return messages;
