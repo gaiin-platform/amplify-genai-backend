@@ -7,6 +7,7 @@ from urllib.parse import quote
 from integrations.oauth import get_ms_graph_session
 from integrations.o365.html_utils import html_to_plain_text, markdown_to_html
 from integrations.o365.admin_config import get_default_timezone_windows
+from integrations.o365.graph_path import encode_path_id
 from integrations.o365.attachment_staging import (
     stage_attachment_in_s3,
     staged_attachment_note,
@@ -250,7 +251,7 @@ def get_message_details(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/messages/{message_id}"
+        url = f"{GRAPH_ENDPOINT}/me/messages/{encode_path_id(message_id)}"
 
         # Build select fields based on include_body parameter
         if include_body:
@@ -380,7 +381,7 @@ def delete_message(current_user: str, message_id: str, access_token: str) -> Dic
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/messages/{message_id}"
+        url = f"{GRAPH_ENDPOINT}/me/messages/{encode_path_id(message_id)}"
         response = session.delete(url)
 
         if response.status_code == 204:
@@ -411,7 +412,7 @@ def get_attachments(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/messages/{message_id}/attachments"
+        url = f"{GRAPH_ENDPOINT}/me/messages/{encode_path_id(message_id)}/attachments"
         response = session.get(url)
 
         if not response.ok:
@@ -460,7 +461,7 @@ def download_attachment(
         session = get_ms_graph_session(current_user, integration_name, access_token)
         
         # Get attachment metadata
-        metadata_url = f"{GRAPH_ENDPOINT}/me/messages/{message_id}/attachments/{attachment_id}"
+        metadata_url = f"{GRAPH_ENDPOINT}/me/messages/{encode_path_id(message_id)}/attachments/{encode_path_id(attachment_id)}"
         metadata_response = session.get(metadata_url)
 
         if not metadata_response.ok:
@@ -481,7 +482,7 @@ def download_attachment(
                 "isInline": attachment_metadata.get("isInline", False),
                 "lastModifiedDateTime": attachment_metadata.get("lastModifiedDateTime")
             }
-            content_url = f"{GRAPH_ENDPOINT}/me/messages/{message_id}/attachments/{attachment_id}/$value"
+            content_url = f"{GRAPH_ENDPOINT}/me/messages/{encode_path_id(message_id)}/attachments/{encode_path_id(attachment_id)}/$value"
 
             # Fetch the bytes server-side (the Lambda holds the Graph session; callers
             # only have an Amplify API key) and always deliver them via S3.
@@ -827,7 +828,7 @@ def update_message(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/messages/{message_id}"
+        url = f"{GRAPH_ENDPOINT}/me/messages/{encode_path_id(message_id)}"
         response = session.patch(url, json=changes)
         if not response.ok:
             handle_graph_error(response)
@@ -888,7 +889,7 @@ def create_draft(
         if reply_to_message_id:
             # ── Threaded reply draft ──
             # Step 1: createReply — gives us a draft in the same conversation thread
-            create_reply_url = f"{GRAPH_ENDPOINT}/me/messages/{reply_to_message_id}/createReply"
+            create_reply_url = f"{GRAPH_ENDPOINT}/me/messages/{encode_path_id(reply_to_message_id)}/createReply"
             reply_response = session.post(create_reply_url, json={})
             if not reply_response.ok:
                 handle_graph_error(reply_response)
@@ -899,7 +900,7 @@ def create_draft(
             # Step 2: PATCH the draft to set our actual body content
             if draft_id and body:
                 ct = "HTML" if use_html else "Text"
-                patch_url = f"{GRAPH_ENDPOINT}/me/messages/{draft_id}"
+                patch_url = f"{GRAPH_ENDPOINT}/me/messages/{encode_path_id(draft_id)}"
                 patch_payload = {
                     "body": {"contentType": ct, "content": body},
                 }
@@ -1079,7 +1080,7 @@ def send_draft(current_user: str, message_id: str, access_token: str = None) -> 
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/messages/{message_id}/send"
+        url = f"{GRAPH_ENDPOINT}/me/messages/{encode_path_id(message_id)}/send"
         response = session.post(url, json={})
         if response.status_code not in [202, 204]:
             handle_graph_error(response)
@@ -1108,7 +1109,7 @@ def reply_to_message(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/messages/{message_id}/reply"
+        url = f"{GRAPH_ENDPOINT}/me/messages/{encode_path_id(message_id)}/reply"
         payload = {"comment": comment}
         response = session.post(url, json=payload)
         if not response.ok:
@@ -1138,7 +1139,7 @@ def reply_all_message(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/messages/{message_id}/replyAll"
+        url = f"{GRAPH_ENDPOINT}/me/messages/{encode_path_id(message_id)}/replyAll"
         payload = {"comment": comment}
         response = session.post(url, json=payload)
         if not response.ok:
@@ -1175,7 +1176,7 @@ def forward_message(
         raise OutlookError("At least one recipient is required to forward a message")
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/messages/{message_id}/forward"
+        url = f"{GRAPH_ENDPOINT}/me/messages/{encode_path_id(message_id)}/forward"
         payload = {
             "comment": comment,
             "toRecipients": [
@@ -1213,7 +1214,7 @@ def move_message(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/messages/{message_id}/move"
+        url = f"{GRAPH_ENDPOINT}/me/messages/{encode_path_id(message_id)}/move"
         payload = {"destinationId": destination_folder_id}
         response = session.post(url, json=payload)
         if not response.ok:
@@ -1441,7 +1442,7 @@ def add_attachment(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/messages/{message_id}/attachments"
+        url = f"{GRAPH_ENDPOINT}/me/messages/{encode_path_id(message_id)}/attachments"
         payload = {
             "@odata.type": "#microsoft.graph.fileAttachment",
             "name": name,
@@ -1477,7 +1478,7 @@ def delete_attachment(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/messages/{message_id}/attachments/{attachment_id}"
+        url = f"{GRAPH_ENDPOINT}/me/messages/{encode_path_id(message_id)}/attachments/{encode_path_id(attachment_id)}"
         response = session.delete(url)
         if response.status_code == 204:
             return {"status": "attachment deleted", "attachment_id": attachment_id}
