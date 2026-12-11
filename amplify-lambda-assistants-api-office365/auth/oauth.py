@@ -5,7 +5,16 @@ import json
 from pycommon.logger import getLogger
 logger = getLogger("office365_refresh_oauth")
 
-def refresh_integration_token(access_token, integration):
+def refresh_integration_token_with_status(access_token, integration):
+    """
+    Ask the integrations service to refresh the user's stored token.
+
+    Returns a dict:
+      success         - True if the token was refreshed and stored
+      reauth_required - True if the refresh token itself is expired/revoked, so the
+                        user has to reconnect the integration (retrying cannot help)
+      message         - failure detail from the service, if any
+    """
     logger.info("Initiate refresh integration token call")
 
     refresh_endpoint = os.environ["API_BASE_URL"] + "/integrations/oauth/refresh_token"
@@ -26,14 +35,21 @@ def refresh_integration_token(access_token, integration):
             response.json()
         )  # to adhere to object access return response dict
 
-        if response.status_code != 200 or not response_content.get("success", False):
-            return False
-        elif response.status_code == 200 and response_content.get("success", False):
-            return True
+        if response.status_code == 200 and response_content.get("success", False):
+            return {"success": True, "reauth_required": False, "message": None}
+        return {
+            "success": False,
+            "reauth_required": bool(response_content.get("reauth_required", False)),
+            "message": response_content.get("message"),
+        }
 
     except Exception as e:
         logger.error("Error refreshing integration token: %s", e)
-        return False
+        return {"success": False, "reauth_required": False, "message": str(e)}
+
+
+def refresh_integration_token(access_token, integration):
+    return refresh_integration_token_with_status(access_token, integration)["success"]
 
 
 def get_user_integrations(access_token):

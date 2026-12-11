@@ -7,7 +7,7 @@ from .integrationsList import integrations_list
 from pycommon.api.secrets import get_secret_parameter
 from pycommon.api.auth_admin import verify_user_as_admin
 from auth.oauth_encryption import decrypt_oauth_data
-from auth.oauth import refresh_integration_token, get_user_integrations_with_status
+from auth.oauth import refresh_integration_token_with_status, get_user_integrations_with_status
 from pycommon.authz import validated, setup_validated
 from schemata.schema_validation_rules import rules
 from schemata.permissions import get_permission_checker
@@ -97,7 +97,12 @@ def get_user_credentials(
         "Retrieving credentials for user %s and integration %s using key %s", current_user, integration, item_key
     )
     try:
-        response = oauth_user_table.get_item(Key={"user_integration": item_key})
+        # Strongly consistent read: this runs right after a refresh has written new
+        # credentials, and an eventually consistent read can still return the old,
+        # expired ones.
+        response = oauth_user_table.get_item(
+            Key={"user_integration": item_key}, ConsistentRead=True
+        )
         record = response.get("Item")
         if record and "integrations" in record:
             integration_map = record["integrations"]
@@ -118,10 +123,17 @@ def get_user_credentials(
                     logger.info(
                         "Credentials for user %s and integration %s are expired", current_user, integration
                     )
-                    result = refresh_integration_token(access_token, integration)
-                    if not result:
+                    result = refresh_integration_token_with_status(access_token, integration)
+                    if not result["success"]:
+                        if result["reauth_required"]:
+                            # The refresh token itself is expired/revoked. This will not
+                            # recover on its own; the user has to reconnect.
+                            raise IntegrationDisconnectedError(
+                                integration, "authorization_expired_or_revoked"
+                            )
                         raise Exception(
                             f"Failed to refresh credentials for user {current_user} and integration {integration}"
+                            + (f": {result['message']}" if result.get("message") else "")
                         )
 
                     return get_user_credentials(
