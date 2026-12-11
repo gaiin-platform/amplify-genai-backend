@@ -59,6 +59,7 @@ def generate_response(
                 tools=tools,
                 max_completion_tokens=4096,
                 allowed_openai_params=["tools"],
+                **tools_reasoning_params(model),
             )
 
             if response.choices[0].message.tool_calls:
@@ -243,6 +244,26 @@ def is_bedrock_model(model):
 
 def is_gemini_model(model):
     return model and "gemini" in model
+
+
+def tools_reasoning_params(model):
+    """Extra completion kwargs needed when sending tools to `model`.
+
+    OpenAI rejects function tools on /v1/chat/completions when reasoning_effort is
+    anything but 'none' ("Function tools with reasoning_effort are not supported
+    for <model> ..."). Models such as gpt-5.5/5.6 default to reasoning on, so for
+    direct-OpenAI models whose litellm metadata says they accept 'none' we send it
+    explicitly. Models that do not accept 'none' (o-series, gpt-5, gpt-5-mini, ...)
+    support tools on chat completions as-is and are left untouched, as is any
+    model litellm has no metadata for.
+    """
+    provider, _, model_name = (model or "").partition("/")
+    if provider != "openai" or not model_name:
+        return {}
+    info = litellm.model_cost.get(model_name) or litellm.model_cost.get(model)
+    if isinstance(info, dict) and info.get("supports_none_reasoning_effort") is True:
+        return {"reasoning_effort": "none"}
+    return {}
 
 
 def get_model_provider(model_id):
