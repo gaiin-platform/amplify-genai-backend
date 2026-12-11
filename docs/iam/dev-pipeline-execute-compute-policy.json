@@ -41,6 +41,12 @@
       ]
     },
     {
+      "Sid": "LambdaExternalPandocLayer",
+      "Effect": "Allow",
+      "Action": "lambda:GetLayerVersion",
+      "Resource": "arn:aws:lambda:<REGION>:<ACCOUNT_ID>:layer:pandoc_layer:*"
+    },
+    {
       "Sid": "LambdaEventSourceMappingsNeedFunctionArn",
       "Effect": "Allow",
       "Action": [

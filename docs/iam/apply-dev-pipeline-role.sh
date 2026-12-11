@@ -159,6 +159,8 @@ else
   check cloudformation:ExecuteChangeSet "arn:aws:cloudformation:$REGION:$ACCOUNT_ID:stack/some-other-stack/1" implicitDeny
   check cloudformation:DeleteStack "$stack" explicitDeny
   check lambda:UpdateFunctionCode "arn:aws:lambda:$REGION:$ACCOUNT_ID:function:amplify-$DEP_NAME-admin-dev-x" allowed
+  check lambda:GetLayerVersion "arn:aws:lambda:$REGION:$ACCOUNT_ID:layer:pandoc_layer:1" allowed
+  check lambda:GetLayerVersion "arn:aws:lambda:$REGION:$ACCOUNT_ID:layer:some-other-layer:1" implicitDeny
   check dynamodb:UpdateTable "arn:aws:dynamodb:$REGION:$ACCOUNT_ID:table/amplify-$DEP_NAME-admin-dev-x" allowed
   check dynamodb:DeleteTable "arn:aws:dynamodb:$REGION:$ACCOUNT_ID:table/amplify-$DEP_NAME-admin-dev-x" explicitDeny
   check dynamodb:PutItem "arn:aws:dynamodb:$REGION:$ACCOUNT_ID:table/amplify-$DEP_NAME-admin-dev-x" implicitDeny
