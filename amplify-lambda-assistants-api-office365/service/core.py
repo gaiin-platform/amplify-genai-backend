@@ -4146,7 +4146,7 @@ def create_document_handler(current_user, data):
             },
             "filter_query": {
                 "type": "string",
-                "description": "Optional OData filter query",
+                "description": "Optional OData $filter query. Date/time literals MUST be ISO 8601 with a timezone, in the form yyyy-MM-ddTHH:mm:ssZ or yyyy-MM-ddTHH:mm:ss+HH:mm (the colon in the offset is required), e.g. receivedDateTime ge 2026-08-16T13:33:00Z or receivedDateTime ge 2026-08-16T08:33:00-05:00; do not put quotes around them.",
             },
             "include_body": {
                 "type": "boolean",
@@ -4278,7 +4278,7 @@ def download_shared_mailbox_attachment_handler(current_user, data):
             },
             "search_query": {
                 "type": "string",
-                "description": "Search query string (KQL or simple text)",
+                "description": "Search text. The whole string is sent to Microsoft Graph as one quoted phrase.",
             },
             "top": {
                 "type": "integer",

@@ -10,6 +10,7 @@ from integrations.o365.attachment_staging import (
     staged_attachment_note,
 )
 from integrations.o365.graph_path import encode_path_id
+from integrations.o365 import odata_filters
 
 from pycommon.logger import getLogger
 
@@ -129,6 +130,8 @@ def list_shared_mailbox_messages(
         select_fields = f"{base_select},body" if include_body else base_select
 
         if filter_query:
+            # Rewrite date literals into the format Graph requires (e.g. "-0500" -> "-05:00").
+            filter_query = odata_filters.normalize_filter_query_dates(filter_query, SharedInboxError)
             params = {
                 "$filter": filter_query,
                 "$top": top,
@@ -364,6 +367,20 @@ def download_shared_mailbox_attachment(
         raise SharedInboxError(f"Network error downloading shared mailbox attachment: {str(e)}")
 
 
+def _quote_search_phrase(search_query: str) -> str:
+    """Wrap a search string as a single quoted $search phrase.
+
+    A pair of quotes the caller already put around the whole query is removed first
+    (otherwise the result is ""text""), and any remaining double quote or backslash is
+    escaped so it cannot end the phrase early.
+    """
+    text = (search_query or "").strip()
+    if len(text) >= 2 and text.startswith('"') and text.endswith('"'):
+        text = text[1:-1]
+    text = text.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{text}"'
+
+
 def search_shared_mailbox_messages(
     current_user: str,
     mailbox_email: str,
@@ -394,7 +411,7 @@ def search_shared_mailbox_messages(
         select_fields = f"{base_select},body" if include_body else base_select
 
         params = {
-            "$search": f'"{search_query}"',
+            "$search": _quote_search_phrase(search_query),
             "$top": top,
             "$select": select_fields,
         }
