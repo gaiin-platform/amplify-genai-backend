@@ -14,14 +14,16 @@ The original assignment had the pipeline execute change sets after an approval i
 | Event | Result |
 |---|---|
 | Push to `dev` | Detect changed services, create a change set for each one, execute the safe ones and hold the rest (when automatic execution is on) |
-| Pull request into `dev` | Detect changed services, then run `sls package` for each one. No change set is created |
+| Pull request into `dev` (from a repository admin) | Detect changed services, then run `sls package` for each one. No change set is created. **No approval needed.** See "Who needs approval" |
+| Pull request into `dev` (from anyone else in this repository) | Same, but the validation waits for a reviewer's approval |
 | Pull request from Dependabot or a fork | Detection only. Validation is skipped, because these runs get no Environment secrets |
 | Manual run (`workflow_dispatch`) from `dev` | Same as a push, for the services you type in, or `all`. `all` includes the manual services, so it never executes automatically |
 | Any run from another branch | A test run. Its change sets are never executed. See "Test change sets" below |
 | A manual service changed | The run says so at the top and leaves it out. Nothing in that run is executed automatically. See "Manual services" below |
 
-The run has three jobs.
+The run has four jobs.
 
+0. **Check pull request author.** Decides whether the pull request is trusted. See "Who needs approval".
 1. **Detect changed services.** Runs the script self-tests, then maps changed files to service folders.
 2. **Plan (service).** One job per service. For pushes and manual runs the jobs run one at a time, in dependency order, and the run stops at the first failure or held change set. They create the change set and then execute it or hold it. For pull requests they run side by side and only package.
 3. **Review summary.** One table with every change set of the run, in the order they should be executed.
@@ -165,9 +167,24 @@ A push is compared against the last successful run of this workflow on `dev`, no
 
 The detect job fails with a clear message when a folder has a `serverless.yml` but is in neither list.
 
+## Who needs approval
+
+Pull requests run with the `pull_request_target` event, so the workflow file is always read from `dev`. A pull request cannot change it. The `trust` job (no checkout, no secrets) looks up the role of the pull request **author** and of the **person who pushed** the commit, and the branch must be in this repository. When both are repository admins, validation runs in `development-pr-admin` and starts at once. Otherwise it runs in `development-pr` and waits for a reviewer.
+
+| Who | Validation | Merge into `dev` | Deploy after the merge |
+|---|---|---|---|
+| Repository admin (members of the `amplify-genai-admins` team, which holds the admin role) | Starts automatically | Can merge without a second reviewer (ruleset bypass) | Starts automatically |
+| Anyone else with write access | Waits for approval in `development-pr`. The author cannot approve their own run | Needs 1 approving review | Starts automatically |
+
+* **Admin membership is repository permission, not a team lookup.** The workflow token cannot read organization teams, so the check uses the effective repository role (`admin`). Adding someone to `amplify-genai-admins` grants it, and removing them (and any direct admin grant) takes it away. Check *Settings > Collaborators and teams* if someone should not be trusted.
+* **A push by a non-admin onto an admin's branch makes the pull request untrusted again**, because the pusher is checked, not only the author.
+* **Re-running a run keeps its original author, pusher and commit.** A new commit starts a new run and is checked again.
+* **Merging is the deploy decision.** A pull request is only packaged. Nothing is deployed to the shared `dev` stack before the merge, so concurrent pull requests cannot overwrite each other. The push to `dev` then creates the change sets, and executes the safe ones when `AUTO_EXECUTE_CHANGESETS` is `true`.
+* Change sets that would delete or replace something that can hold data are still held for a person to execute from the Console. That is the one approval that remains.
+
 ## Before approving a pull request run
 
-Pull request validation runs in the `development-pr` Environment and waits for a reviewer. **Approving it is a code review.** The job runs code from the pull request with the var-file secret and the read-only AWS role, so a malicious or careless change could print or send those values. Before you approve, check the pull request's diff for:
+Pull request validation from anyone who is not a repository admin runs in the `development-pr` Environment and waits for a reviewer. (Admin pull requests skip this, because an admin can already merge to `dev`, which runs the full pipeline.) **Approving it is a code review.** The job runs code from the pull request with the var-file secret and the read-only AWS role, so a malicious or careless change could print or send those values. Before you approve, check the pull request's diff for:
 
 1. Changes to `.github/workflows/` or `.github/scripts/`.
 2. Changes to `package.json`, `package-lock.json` or any `scripts` entry, since `npm ci` runs install scripts.
@@ -182,7 +199,8 @@ If any of these appear and you do not understand why, do not approve the run.
 | Item | Where | Notes |
 |---|---|---|
 | Environment `development` | GitHub repo settings | Restrict deployment branches to `dev` |
-| Environment `development-pr` | GitHub repo settings | Used by pull requests. Required reviewers, without self-review |
+| Environment `development-pr` | GitHub repo settings | Used by pull requests from non-admins. Required reviewers, without self-review |
+| Environment `development-pr-admin` | GitHub repo settings | Used by pull requests from repository admins. **No reviewers.** Deployment branches: `dev` only (the ref that `pull_request_target` runs on). Same read-only role, region and var-file secret as `development-pr` |
 | Variable `AWS_IAM_ROLE_ARN` | Each Environment | Role assumed through GitHub OIDC |
 | Variable `AWS_REGION` | Each Environment | `us-east-1` |
 | Variable `AUTO_EXECUTE_CHANGESETS` | `development` only | `true` turns automatic execution on. Leave it unset until the role below is ready |
@@ -196,7 +214,7 @@ If any of these appear and you do not understand why, do not approve the run.
 * **Explicit deny:** `cloudformation:UpdateStack` and `cloudformation:DeleteStack`. Executing a change set does not need either. The old deny on `cloudformation:ExecuteChangeSet` must be **removed**, or automatic execution fails.
 * **For automatic execution**, run `docs/iam/apply-dev-pipeline-role.sh`. It attaches three policies that allow `ExecuteChangeSet` on `amplify-<dep>-*-dev` stacks, the actions CloudFormation needs to create, change and delete the stacks' resources, and the API Gateway custom domain access that `amplify-lambda` needs. See "Setting up the role for automatic execution".
 
-**Role for `development-pr`.** Read-only: SSM parameters under `/amplify/dev/`. Confirmed sufficient for `sls package` on `amplify-lambda-admin`.
+**Role for `development-pr` and `development-pr-admin`.** Read-only: SSM parameters under `/amplify/dev/`. Confirmed sufficient for `sls package` on `amplify-lambda-admin`. The role's trust policy must accept both `repo:gaiin-platform/amplify-genai-backend:environment:development-pr` and `repo:gaiin-platform/amplify-genai-backend:environment:development-pr-admin`.
 
 ## Setting up the role for automatic execution
 

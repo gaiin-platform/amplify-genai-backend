@@ -30,7 +30,11 @@ name: Deploy Dev (create change sets)
 on:
   push:
     branches: [dev]
-  pull_request:
+  # pull_request_target, not pull_request: the workflow file is read from `dev`, so a pull
+  # request cannot edit it to reach the no-approval Environment. The pull request's own code
+  # is checked out explicitly (head sha) only in the jobs that need it. See
+  # "Who needs approval" in docs/deployment-pipeline.md.
+  pull_request_target:
     branches: [dev]
   workflow_dispatch:
     inputs:
@@ -50,8 +54,8 @@ concurrency:
   # GitHub keeps only one pending run per group, so a queued run can be replaced
   # by a newer one. That is safe here because the detect job diffs against the
   # last SUCCESSFUL run, not against the previous push.
-  group: deploy-dev-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.number) || 'dev' }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: deploy-dev-${{ github.event_name == 'pull_request_target' && format('pr-{0}', github.event.number) || 'dev' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request_target' }}
 
 env:
   STAGE: dev
@@ -60,6 +64,65 @@ env:
   DEPLOY_CONFIG: .github/scripts/deploy-config.json
 
 jobs:
+  # ---------------------------------------------------------------------------
+  # 0. Who opened the pull request?
+  #    A pull request is TRUSTED when both its author and the person who pushed the
+  #    event's commit are repository admins (in practice the members of the
+  #    amplify-genai-admins team, which holds the admin role), and its branch is in this
+  #    repository. Only then does validation run in `development-pr-admin`, which has no
+  #    reviewers. Everyone else keeps the approval in `development-pr`.
+  #    This job never checks out the pull request: it decides who may skip the approval,
+  #    so it must not run any code the pull request controls.
+  # ---------------------------------------------------------------------------
+  trust:
+    name: Check pull request author
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      trusted: ${{ steps.check.outputs.trusted }}
+    steps:
+      - name: Look up author and pusher roles
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+          PUSHER: ${{ github.actor }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          set -euo pipefail
+          trusted=false
+          reason="not a pull request"
+          if [ "$EVENT" = "pull_request_target" ]; then
+            if [ "$HEAD_REPO" != "$GITHUB_REPOSITORY" ]; then
+              reason="branch is not in this repository"
+            else
+              trusted=true
+              reason="author ${AUTHOR} and pusher ${PUSHER} are repository admins"
+              for user in "$AUTHOR" "$PUSHER"; do
+                # Logins only contain letters, digits and hyphens (bots have a [bot] suffix and
+                # are never admins). Anything else is refused before it reaches a URL.
+                if ! [[ "$user" =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]]; then
+                  trusted=false; reason="${user} is not an admin"; break
+                fi
+                role="$(gh api "repos/${GITHUB_REPOSITORY}/collaborators/${user}/permission" --jq '.role_name' 2>/dev/null || true)"
+                if [ "$role" != "admin" ]; then
+                  trusted=false; reason="${user} is not a repository admin (role: ${role:-none})"; break
+                fi
+              done
+            fi
+          fi
+          echo "trusted=${trusted}" >> "$GITHUB_OUTPUT"
+          if [ "$EVENT" = "pull_request_target" ]; then
+            if [ "$trusted" = true ]; then
+              echo "Trusted pull request: ${reason}. Validation runs without an approval." >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "Validation needs a reviewer's approval in \`development-pr\`: ${reason}." >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+
   # ---------------------------------------------------------------------------
   # 1. Which services changed?
   # ---------------------------------------------------------------------------
@@ -76,6 +139,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          # pull_request_target checks out `dev` by default. Pull requests need their own
+          # commit, pinned to the sha that the trust job evaluated. Other events use the default.
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false   # code from the pull request runs next to this checkout
           fetch-depth: 0   # full history, the diff needs older commits
 
       - name: Self-test pipeline scripts
@@ -105,7 +172,7 @@ jobs:
             base_note="manual selection"
           else
             range=""
-            if [ "$EVENT" = "pull_request" ]; then
+            if [ "$EVENT" = "pull_request_target" ]; then
               range="${PR_BASE}...${PR_HEAD}"
               base_note="pull request base ${PR_BASE::7}"
             else
@@ -143,12 +210,12 @@ jobs:
           # when one of them changed, because other services depend on them.
           manual="$(jq -r 'keys | join(", ")' "$RUNNER_TEMP/manual.json" 2>/dev/null || true)"
           echo "manual=$manual" >> "$GITHUB_OUTPUT"
-          if [ -n "$manual" ] && [ "$EVENT" != "pull_request" ]; then
+          if [ -n "$manual" ] && [ "$EVENT" != "pull_request_target" ]; then
             echo "::warning title=Not handled by this run: ${manual}::${manual} is deployed by hand and was left out of this run. If it changed, deploy it before executing any change set from this run."
           fi
 
           is_test=false
-          if [ "$EVENT" != "pull_request" ] && [ "$GITHUB_REF" != "refs/heads/${DEPLOY_BRANCH}" ]; then
+          if [ "$EVENT" != "pull_request_target" ] && [ "$GITHUB_REF" != "refs/heads/${DEPLOY_BRANCH}" ]; then
             is_test=true
             if [ "$json" != "[]" ]; then
               echo "::warning title=Test run, not from ${DEPLOY_BRANCH}::This run was started from ${GITHUB_REF}. Its change sets are named gha-test-* and must not be executed."
@@ -160,7 +227,7 @@ jobs:
             echo
             if [ -n "$manual" ]; then
               echo "> [!IMPORTANT]"
-              if [ "$EVENT" = "pull_request" ]; then
+              if [ "$EVENT" = "pull_request_target" ]; then
                 echo "> **\`${manual}\` changed and is deployed by hand.** This pipeline does not validate it. It needs a manual deploy after the merge."
               else
                 echo "> **\`${manual}\` is deployed by hand and was left out of this run.** If it changed, deploy it first. Other services depend on it, so do that before executing any change set from this run."
@@ -177,7 +244,7 @@ jobs:
                 echo "> [!WARNING]"
                 echo "> **Test run.** Started from \`${GITHUB_REF}\`, not from \`${DEPLOY_BRANCH}\`. Change sets are named \`gha-test-*\` and must not be executed."
               fi
-              if [ "$EVENT" = "pull_request" ] && [ "$ACTOR" = "dependabot[bot]" ]; then
+              if [ "$EVENT" = "pull_request_target" ] && [ "$ACTOR" = "dependabot[bot]" ]; then
                 echo
                 echo "Validation is skipped for Dependabot pull requests, because they get no Environment secrets."
               fi
@@ -193,32 +260,39 @@ jobs:
   # ---------------------------------------------------------------------------
   plan:
     name: Plan
-    needs: detect
+    needs: [detect, trust]
     # Skipped for pull requests from forks and from Dependabot: neither gets the
     # Environment secret, so the job could only fail.
     if: >-
       needs.detect.outputs.services != '[]' &&
-      (github.event_name != 'pull_request' ||
+      (github.event_name != 'pull_request_target' ||
        (github.event.pull_request.head.repo.full_name == github.repository &&
         github.actor != 'dependabot[bot]'))
     runs-on: ubuntu-latest
     timeout-minutes: 90   # executing a change set can take long (databases, ...)
     # Each Environment holds its own role ARN, region and var-file secret.
-    #   development    : restricted to the dev branch. Role may create, describe, delete
-    #                    and execute change sets. Also holds the variable
-    #                    AUTO_EXECUTE_CHANGESETS ("true" turns automatic execution on).
-    #   development-pr : used by pull requests. Read-only role, enough for `sls package`.
-    #                    Approving a run here runs the pull request's code with the
-    #                    var-file secret. See "Before approving a pull request run"
-    #                    in docs/deployment-pipeline.md.
-    environment: ${{ github.event_name == 'pull_request' && 'development-pr' || 'development' }}
+    #   development          : restricted to the dev branch. Role may create, describe, delete
+    #                          and execute change sets. Also holds the variable
+    #                          AUTO_EXECUTE_CHANGESETS ("true" turns automatic execution on).
+    #   development-pr-admin : pull requests from repository admins (see the trust job). Read-only
+    #                          role, enough for `sls package`. No reviewers. Restricted to the dev
+    #                          branch, which is the ref pull_request_target runs on, so only this
+    #                          workflow (read from dev) can reach it.
+    #   development-pr       : every other pull request from this repository. Same read-only role.
+    #                          Approving a run here runs the pull request's code with the
+    #                          var-file secret. See "Before approving a pull request run"
+    #                          in docs/deployment-pipeline.md.
+    environment: >-
+      ${{ github.event_name == 'pull_request_target'
+          && (needs.trust.outputs.trusted == 'true' && 'development-pr-admin' || 'development-pr')
+          || 'development' }}
     permissions:
       contents: read
       id-token: write   # AWS OIDC
     strategy:
       # Pull requests only package, so they can run side by side and report every failure.
-      fail-fast: ${{ github.event_name != 'pull_request' }}
-      max-parallel: ${{ github.event_name == 'pull_request' && 5 || 1 }}
+      fail-fast: ${{ github.event_name != 'pull_request_target' }}
+      max-parallel: ${{ github.event_name == 'pull_request_target' && 5 || 1 }}
       matrix:
         service: ${{ fromJSON(needs.detect.outputs.services) }}
     env:
@@ -227,6 +301,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false   # code from the pull request runs next to this checkout
           fetch-depth: 0   # the summary lists commits since the stack was last updated
 
       - uses: actions/setup-node@v4
@@ -322,7 +398,7 @@ jobs:
 
       # ---- pull requests: validate only ----
       - name: Package (pull request validation)
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request_target'
         working-directory: ${{ matrix.service }}
         run: |
           set -euo pipefail
@@ -331,7 +407,7 @@ jobs:
 
       # ---- push / manual run: create the change set, do NOT execute ----
       - name: Create change set
-        if: github.event_name != 'pull_request'
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         id: cs
         working-directory: ${{ matrix.service }}
         run: |
@@ -376,7 +452,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Describe and analyze change set
-        if: github.event_name != 'pull_request'
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         id: analyze
         env:
           CS: ${{ steps.cs.outputs.cs }}
@@ -447,7 +523,7 @@ jobs:
       # a stale one. Runs from dev only delete gha-* change sets, test runs only delete
       # gha-test-* ones, and change sets made by people are never touched.
       - name: Clean up stale change sets
-        if: github.event_name != 'pull_request'
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         env:
           CS: ${{ steps.cs.outputs.cs }}
           STACK: ${{ steps.cs.outputs.stack }}
@@ -474,7 +550,7 @@ jobs:
       # data. Runs after the cleanup above, so it is the only gha-* change set left on the stack.
       - name: Execute change set
         if: >-
-          github.event_name != 'pull_request' &&
+          (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
           steps.analyze.outputs.auto == 'on' &&
           steps.analyze.outputs.decision == 'execute'
         env:
@@ -521,7 +597,7 @@ jobs:
       # "Re-run failed jobs" on this run.
       - name: Hold for manual review
         if: >-
-          github.event_name != 'pull_request' &&
+          (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
           steps.analyze.outputs.auto == 'on' &&
           steps.analyze.outputs.decision == 'manual'
         env:
@@ -533,7 +609,7 @@ jobs:
 
       # Uploaded even when the analysis failed, so the summary can show the reason.
       - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+        if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
         with:
           name: plan-${{ matrix.service }}
           path: plan-out/
@@ -550,7 +626,7 @@ jobs:
     needs: [detect, plan]
     if: >-
       !cancelled() &&
-      github.event_name != 'pull_request' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
       needs.detect.result == 'success' &&
       needs.detect.outputs.services != '[]'
     runs-on: ubuntu-latest
