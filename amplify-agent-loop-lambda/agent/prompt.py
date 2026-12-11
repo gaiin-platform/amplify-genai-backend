@@ -2,6 +2,7 @@ import json
 import os
 import random
 import re
+import time
 import traceback
 from typing import List
 
@@ -21,10 +22,68 @@ class Prompt:
     metadata: dict = {}
 
 
+# Transient provider failures worth a short retry. Deterministic errors
+# (BadRequest, Authentication, ContextWindowExceeded, ...) are never retried.
+_RETRYABLE_EXCEPTION_NAMES = (
+    "ServiceUnavailableError",
+    "InternalServerError",
+    "BadGatewayError",
+    "Timeout",
+    "APIConnectionError",
+    "RateLimitError",
+)
+_RETRYABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504}
+
+# Total attempts (first call included) and base backoff. Worst case sleeps
+# are ~1.5s + ~3s, small next to the 900s Lambda timeout.
+LLM_MAX_ATTEMPTS = 3
+LLM_RETRY_BASE_DELAY_SECONDS = 1.0
+
+
+def _is_retryable_llm_error(e: Exception) -> bool:
+    retryable_classes = tuple(
+        cls
+        for cls in (getattr(litellm, name, None) for name in _RETRYABLE_EXCEPTION_NAMES)
+        if isinstance(cls, type)
+    )
+    if retryable_classes and isinstance(e, retryable_classes):
+        return True
+    return getattr(e, "status_code", None) in _RETRYABLE_STATUS_CODES
+
+
+def _completion_with_retry(**kwargs):
+    """litellm.completion with bounded retry + jittered backoff on transient errors."""
+    for attempt in range(1, LLM_MAX_ATTEMPTS + 1):
+        try:
+            return completion(**kwargs)
+        except Exception as e:
+            if attempt >= LLM_MAX_ATTEMPTS or not _is_retryable_llm_error(e):
+                raise
+            delay = (
+                LLM_RETRY_BASE_DELAY_SECONDS
+                * (2 ** (attempt - 1))
+                * random.uniform(0.5, 1.5)
+            )
+            logger.warning(
+                f"Transient LLM error ({type(e).__name__}) on attempt "
+                f"{attempt}/{LLM_MAX_ATTEMPTS}; retrying in {delay:.2f}s: {e}"
+            )
+            time.sleep(delay)
+
+
 def generate_response(
-    model, prompt: Prompt, account_details: dict, details: dict = {}
+    model,
+    prompt: Prompt,
+    account_details: dict,
+    details: dict = {},
+    best_effort: bool = False,
 ) -> str:
-    """Call LLM to get response"""
+    """Call LLM to get response.
+
+    Transient provider errors are retried a few times. If the call still fails
+    it is re-raised; with best_effort=True (the caller treats failure as
+    non-fatal) it is logged as a warning instead of a HIGH critical error.
+    """
 
     rate_limit = account_details.get("rate_limit")
     if rate_limit and os.environ.get("COST_CALCULATIONS_DYNAMO_TABLE"):
@@ -42,7 +101,7 @@ def generate_response(
         response = None
         if not tools:
             logger.debug("Prompting without tools.")
-            response = completion(
+            response = _completion_with_retry(
                 model=model,
                 messages=messages,
                 max_completion_tokens=32768,
@@ -53,7 +112,7 @@ def generate_response(
             # allowed_openai_params tells LiteLLM to pass 'tools' through even for
             # models it doesn't have a capability map for (e.g. new Bedrock-hosted
             # OpenAI models like us.openai.gpt-5.6-*).
-            response = completion(
+            response = _completion_with_retry(
                 model=model,
                 messages=messages,
                 tools=tools,
@@ -151,6 +210,14 @@ def generate_response(
             logger.warning(f"Warning: Failed to record usage: {e}")
 
     except Exception as e:
+        if best_effort:
+            # Caller treats failure as non-fatal and falls back, so do not page.
+            logger.warning(
+                f"Best-effort LLM call failed (model={model}, has_tools={bool(tools)}): {e}",
+                exc_info=True,
+            )
+            raise
+
         logger.error(f"Error generating response: {e}", exc_info=True)
         logger.error("Prompt: ")
         for message in messages:
@@ -365,8 +432,11 @@ def create_llm(
             logger.info(f"Prompting using advanced model: {advanced_model_str}")
             model_str = advanced_model_str
 
+        best_effort = isinstance(prompt.metadata, dict) and bool(
+            prompt.metadata.get("best_effort", False)
+        )
         result, token_cost = generate_response(
-            model_str, prompt, account_details, details
+            model_str, prompt, account_details, details, best_effort=best_effort
         )
         total_cost += token_cost
         return result
