@@ -2,6 +2,7 @@ import json
 import requests
 from typing import Dict, List, Optional, Union, BinaryIO
 from integrations.oauth import get_ms_graph_session
+from integrations.o365.graph_path import encode_path_id
 
 integration_name = "microsoft_drive"
 GRAPH_ENDPOINT = "https://graph.microsoft.com/v1.0"
@@ -66,7 +67,7 @@ def list_drive_items(
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
         # Request sensitivity label along with other metadata
-        url = f"{GRAPH_ENDPOINT}/me/drive/items/{folder_id}/children?$top={page_size}&$select=id,name,size,file,folder,createdDateTime,lastModifiedDateTime,shared,createdBy,lastModifiedBy,sensitivityLabel"
+        url = f"{GRAPH_ENDPOINT}/me/drive/items/{encode_path_id(folder_id)}/children?$top={page_size}&$select=id,name,size,file,folder,createdDateTime,lastModifiedDateTime,shared,createdBy,lastModifiedBy,sensitivityLabel"
 
         all_items = []
         while url:
@@ -168,7 +169,7 @@ def _simple_upload(
     folder_id: str,
 ) -> Dict:
     """Helper function for simple file uploads"""
-    url = f"{GRAPH_ENDPOINT}/me/drive/items/{folder_id}:/{file_path}:/content"
+    url = f"{GRAPH_ENDPOINT}/me/drive/items/{encode_path_id(folder_id)}:/{file_path}:/content"
     response = session.put(url, data=content)
 
     if not response.ok:
@@ -187,7 +188,7 @@ def _large_file_upload(
     """Helper function for large file uploads using upload sessions"""
     # Create upload session
     url = (
-        f"{GRAPH_ENDPOINT}/me/drive/items/{folder_id}:/{file_path}:/createUploadSession"
+        f"{GRAPH_ENDPOINT}/me/drive/items/{encode_path_id(folder_id)}:/{file_path}:/createUploadSession"
     )
     response = session.post(url)
 
@@ -240,7 +241,7 @@ def download_file(current_user: str, item_id: str, access_token: str = None) -> 
         session = get_ms_graph_session(current_user, integration_name, access_token)
 
         # Get file metadata including sensitivity label
-        url = f"{GRAPH_ENDPOINT}/me/drive/items/{item_id}"
+        url = f"{GRAPH_ENDPOINT}/me/drive/items/{encode_path_id(item_id)}"
         params = {"$select": "id,name,file,sensitivityLabel,@microsoft.graph.downloadUrl"}
         response = session.get(url, params=params)
 
@@ -289,7 +290,7 @@ def delete_item(current_user: str, item_id: str, access_token: str) -> Dict:
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/drive/items/{item_id}"
+        url = f"{GRAPH_ENDPOINT}/me/drive/items/{encode_path_id(item_id)}"
         response = session.delete(url)
 
         if response.status_code == 204:
@@ -508,7 +509,7 @@ def format_drive_item(item: Dict) -> Dict:
 def get_drive_item(current_user: str, item_id: str, access_token: str) -> Dict:
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/drive/items/{item_id}"
+        url = f"{GRAPH_ENDPOINT}/me/drive/items/{encode_path_id(item_id)}"
         response = session.get(url)
         if not response.ok:
             handle_graph_error(response)
@@ -525,7 +526,7 @@ def create_folder(
 ) -> Dict:
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/drive/items/{parent_folder_id}/children"
+        url = f"{GRAPH_ENDPOINT}/me/drive/items/{encode_path_id(parent_folder_id)}/children"
         payload = {
             "name": folder_name,
             "folder": {},
@@ -544,7 +545,7 @@ def update_drive_item(
 ) -> Dict:
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/drive/items/{item_id}"
+        url = f"{GRAPH_ENDPOINT}/me/drive/items/{encode_path_id(item_id)}"
         response = session.patch(url, json=updates)
         if not response.ok:
             logger.warning("Drive item update failed. Status: %s, Response: %s", response.status_code, response.text)
@@ -563,7 +564,7 @@ def copy_drive_item(
 ) -> Dict:
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/drive/items/{item_id}/copy"
+        url = f"{GRAPH_ENDPOINT}/me/drive/items/{encode_path_id(item_id)}/copy"
         payload = {"parentReference": {"id": parent_folder_id}, "name": new_name}
         response = session.post(url, json=payload)
         # Copy operations are asynchronous; a 202 status indicates initiation
@@ -597,7 +598,7 @@ def create_sharing_link(
 ) -> Dict:
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/drive/items/{item_id}/createLink"
+        url = f"{GRAPH_ENDPOINT}/me/drive/items/{encode_path_id(item_id)}/createLink"
         payload = {"type": link_type, "scope": scope}
         response = session.post(url, json=payload)
         if not response.ok:
@@ -621,7 +622,7 @@ def invite_to_drive_item(
         roles = ["read"]
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/drive/items/{item_id}/invite"
+        url = f"{GRAPH_ENDPOINT}/me/drive/items/{encode_path_id(item_id)}/invite"
         payload = {
             "recipients": recipients,
             "message": message,

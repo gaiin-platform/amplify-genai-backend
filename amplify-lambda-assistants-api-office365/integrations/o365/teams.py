@@ -3,6 +3,7 @@ import requests
 from typing import Dict, List, Optional, Union
 from datetime import datetime, timedelta
 from integrations.oauth import get_ms_graph_session
+from integrations.o365.graph_path import encode_path_id
 
 integration_name = "microsoft_teams"
 GRAPH_ENDPOINT = "https://graph.microsoft.com/v1.0"
@@ -103,7 +104,7 @@ def list_channels(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/teams/{team_id}/channels"
+        url = f"{GRAPH_ENDPOINT}/teams/{encode_path_id(team_id)}/channels"
         response = session.get(url)
 
         if not response.ok:
@@ -141,7 +142,7 @@ def create_channel(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/teams/{team_id}/channels"
+        url = f"{GRAPH_ENDPOINT}/teams/{encode_path_id(team_id)}/channels"
 
         # Validate channel name
         if not name or len(name) > 50:
@@ -192,7 +193,7 @@ def send_channel_message(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/teams/{team_id}/channels/{channel_id}/messages"
+        url = f"{GRAPH_ENDPOINT}/teams/{encode_path_id(team_id)}/channels/{channel_id}/messages"
 
         if importance not in ["normal", "high", "urgent"]:
             raise TeamsError("Invalid importance level")
@@ -275,7 +276,7 @@ def schedule_meeting(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/teams/{team_id}/schedule"
+        url = f"{GRAPH_ENDPOINT}/teams/{encode_path_id(team_id)}/schedule"
 
         # Validate datetime formats
         try:

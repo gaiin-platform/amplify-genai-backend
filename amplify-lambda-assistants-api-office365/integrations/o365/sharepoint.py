@@ -2,6 +2,7 @@ import json
 import requests
 from typing import Dict, List, Optional, Union, BinaryIO
 from integrations.oauth import get_ms_graph_session
+from integrations.o365.graph_path import encode_path_id
 
 integration_name = "microsoft_sharepoint"
 GRAPH_ENDPOINT = "https://graph.microsoft.com/v1.0"
@@ -195,7 +196,7 @@ def list_site_lists(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/sites/{site_id}/lists"
+        url = f"{GRAPH_ENDPOINT}/sites/{encode_path_id(site_id, safe=',')}/lists"
 
         params = {"$top": top}
 
@@ -243,7 +244,7 @@ def get_list_items(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/sites/{site_id}/lists/{list_id}/items"
+        url = f"{GRAPH_ENDPOINT}/sites/{encode_path_id(site_id, safe=',')}/lists/{encode_path_id(list_id)}/items"
 
         params = {"$top": top}
 
@@ -290,7 +291,7 @@ def create_list_item(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/sites/{site_id}/lists/{list_id}/items"
+        url = f"{GRAPH_ENDPOINT}/sites/{encode_path_id(site_id, safe=',')}/lists/{encode_path_id(list_id)}/items"
 
         if not fields_dict:
             raise SharePointError("Fields dictionary cannot be empty")
@@ -337,7 +338,7 @@ def update_list_item(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/sites/{site_id}/lists/{list_id}/items/{item_id}/fields"
+        url = f"{GRAPH_ENDPOINT}/sites/{encode_path_id(site_id, safe=',')}/lists/{encode_path_id(list_id)}/items/{encode_path_id(item_id)}/fields"
 
         if not fields_dict:
             raise SharePointError("Fields dictionary cannot be empty")
@@ -380,7 +381,7 @@ def delete_list_item(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/sites/{site_id}/lists/{list_id}/items/{item_id}"
+        url = f"{GRAPH_ENDPOINT}/sites/{encode_path_id(site_id, safe=',')}/lists/{encode_path_id(list_id)}/items/{encode_path_id(item_id)}"
         response = session.delete(url)
 
         if response.status_code == 204:
@@ -463,7 +464,7 @@ def list_document_libraries(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/sites/{site_id}/drives"
+        url = f"{GRAPH_ENDPOINT}/sites/{encode_path_id(site_id, safe=',')}/drives"
 
         params = {"$top": top}
 
@@ -512,9 +513,9 @@ def list_library_files(
         session = get_ms_graph_session(current_user, integration_name, access_token)
 
         if folder_path == "root":
-            url = f"{GRAPH_ENDPOINT}/sites/{site_id}/drives/{drive_id}/root/children"
+            url = f"{GRAPH_ENDPOINT}/sites/{encode_path_id(site_id, safe=',')}/drives/{encode_path_id(drive_id)}/root/children"
         else:
-            url = f"{GRAPH_ENDPOINT}/sites/{site_id}/drives/{drive_id}/root:/{folder_path}:/children"
+            url = f"{GRAPH_ENDPOINT}/sites/{encode_path_id(site_id, safe=',')}/drives/{encode_path_id(drive_id)}/root:/{folder_path}:/children"
 
         params = {
             "$top": top,
@@ -563,7 +564,7 @@ def get_file_download_url(
         session = get_ms_graph_session(current_user, integration_name, access_token)
 
         # Get file metadata including sensitivity label
-        url = f"{GRAPH_ENDPOINT}/sites/{site_id}/drives/{drive_id}/items/{item_id}"
+        url = f"{GRAPH_ENDPOINT}/sites/{encode_path_id(site_id, safe=',')}/drives/{encode_path_id(drive_id)}/items/{encode_path_id(item_id)}"
         params = {"$select": "id,name,size,createdDateTime,lastModifiedDateTime,@microsoft.graph.downloadUrl,file,sensitivityLabel"}
 
         response = session.get(url, params=params)
@@ -589,7 +590,7 @@ def get_file_download_url(
         download_url = item.get("@microsoft.graph.downloadUrl")
         if not download_url:
             # Use the content endpoint which always works for authenticated requests
-            download_url = f"{GRAPH_ENDPOINT}/sites/{site_id}/drives/{drive_id}/items/{item_id}/content"
+            download_url = f"{GRAPH_ENDPOINT}/sites/{encode_path_id(site_id, safe=',')}/drives/{encode_path_id(drive_id)}/items/{encode_path_id(item_id)}/content"
 
         return {
             "id": item["id"],
@@ -631,7 +632,7 @@ def get_drive_item_metadata(
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
         
-        url = f"{GRAPH_ENDPOINT}/sites/{site_id}/drives/{drive_id}/items/{item_id}"
+        url = f"{GRAPH_ENDPOINT}/sites/{encode_path_id(site_id, safe=',')}/drives/{encode_path_id(drive_id)}/items/{encode_path_id(item_id)}"
         
         response = session.get(url)
         
@@ -680,9 +681,9 @@ def upload_file_to_library(
             file_data = file_content
         
         if folder_path == "root":
-            url = f"{GRAPH_ENDPOINT}/sites/{site_id}/drives/{drive_id}/root:/{file_name}:/content"
+            url = f"{GRAPH_ENDPOINT}/sites/{encode_path_id(site_id, safe=',')}/drives/{encode_path_id(drive_id)}/root:/{file_name}:/content"
         else:
-            url = f"{GRAPH_ENDPOINT}/sites/{site_id}/drives/{drive_id}/root:/{folder_path}/{file_name}:/content"
+            url = f"{GRAPH_ENDPOINT}/sites/{encode_path_id(site_id, safe=',')}/drives/{encode_path_id(drive_id)}/root:/{folder_path}/{file_name}:/content"
         
         headers = {'Content-Type': 'application/octet-stream'}
         

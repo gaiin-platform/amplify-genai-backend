@@ -7,6 +7,7 @@ from urllib.parse import unquote
 
 import requests
 from integrations.oauth import get_ms_graph_session
+from integrations.o365.graph_path import encode_path_id
 
 integration_name = "microsoft_onenote"
 GRAPH_ENDPOINT = "https://graph.microsoft.com/v1.0"
@@ -110,7 +111,7 @@ def list_sections_in_notebook(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/onenote/notebooks/{notebook_id}/sections"
+        url = f"{GRAPH_ENDPOINT}/me/onenote/notebooks/{encode_path_id(notebook_id)}/sections"
         response = session.get(url)
 
         if not response.ok:
@@ -142,7 +143,7 @@ def list_pages_in_section(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/onenote/sections/{section_id}/pages"
+        url = f"{GRAPH_ENDPOINT}/me/onenote/sections/{encode_path_id(section_id)}/pages"
         response = session.get(url)
 
         if not response.ok:
@@ -176,7 +177,7 @@ def create_page_in_section(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/onenote/sections/{section_id}/pages"
+        url = f"{GRAPH_ENDPOINT}/me/onenote/sections/{encode_path_id(section_id)}/pages"
 
         # Validate inputs
         if not title:
@@ -224,7 +225,7 @@ def get_page_content(current_user: str, page_id: str, access_token: str) -> str:
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/onenote/pages/{page_id}/content"
+        url = f"{GRAPH_ENDPOINT}/me/onenote/pages/{encode_path_id(page_id)}/content"
         response = session.get(url)
 
         if not response.ok:
@@ -386,7 +387,7 @@ def create_page_with_attachment(
         # Close boundary
         payload.extend(f"--{boundary}--\r\n".encode("utf-8"))
 
-        url = f"{GRAPH_ENDPOINT}/me/onenote/sections/{section_id}/pages"
+        url = f"{GRAPH_ENDPOINT}/me/onenote/sections/{encode_path_id(section_id)}/pages"
         response = session.post(url, headers=headers, data=payload)
 
         if not response.ok:

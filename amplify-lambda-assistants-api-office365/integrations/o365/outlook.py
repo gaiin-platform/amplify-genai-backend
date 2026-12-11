@@ -122,7 +122,7 @@ def list_messages(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/mailFolders/{folder_id}/messages"
+        url = f"{GRAPH_ENDPOINT}/me/mailFolders/{encode_path_id(folder_id)}/messages"
 
         # Build select fields based on include_body parameter
         # IMPORTANT: Include conversationId, toRecipients, ccRecipients for thread deduplication and recipient display
@@ -1244,7 +1244,7 @@ def list_folders(current_user: str, access_token: str = None, include_child_fold
                 result.append(folder)
                 child_count = folder.get("childFolderCount", 0)
                 if child_count > 0:
-                    child_url = f"{GRAPH_ENDPOINT}/me/mailFolders/{folder['id']}/childFolders"
+                    child_url = f"{GRAPH_ENDPOINT}/me/mailFolders/{encode_path_id(folder['id'])}/childFolders"
                     children = fetch_with_children(child_url)
                     result.extend(children)
             return result
@@ -1274,7 +1274,7 @@ def get_folder_details(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/mailFolders/{folder_id}"
+        url = f"{GRAPH_ENDPOINT}/me/mailFolders/{encode_path_id(folder_id)}"
         response = session.get(url)
         if not response.ok:
             handle_graph_error(response)
@@ -1496,7 +1496,7 @@ def search_messages(
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
         if folder_id:
-            url = f"{GRAPH_ENDPOINT}/me/mailFolders/{folder_id}/messages"
+            url = f"{GRAPH_ENDPOINT}/me/mailFolders/{encode_path_id(folder_id)}/messages"
         else:
             url = f"{GRAPH_ENDPOINT}/me/messages"
 
