@@ -2,8 +2,9 @@ import base64
 import json
 import requests
 from typing import Dict, List, Optional
+from urllib.parse import quote
 from integrations.oauth import get_ms_graph_session
-from integrations.o365.html_utils import html_to_plain_text
+from integrations.o365.html_utils import html_to_plain_text, markdown_to_html
 from integrations.o365.attachment_staging import (
     stage_attachment_in_s3,
     staged_attachment_note,
@@ -552,6 +553,135 @@ def create_shared_mailbox_draft(
 
     except requests.RequestException as e:
         raise SharedInboxError(f"Network error creating shared mailbox draft: {str(e)}")
+
+
+def update_shared_mailbox_draft(
+    current_user: str,
+    mailbox_email: str,
+    draft_id: str,
+    subject: Optional[str] = None,
+    body: Optional[str] = None,
+    content_type: str = "html",
+    to_recipients: Optional[List[str]] = None,
+    cc_recipients: Optional[List[str]] = None,
+    bcc_recipients: Optional[List[str]] = None,
+    importance: Optional[str] = None,
+    access_token: str = None,
+) -> Dict:
+    """
+    Edits an existing draft in a shared Exchange mailbox. Only the fields that are
+    supplied are changed; a field left as None is not touched, and an empty recipient
+    list clears that recipient field.
+
+    Patching the body replaces the whole body. For a reply draft this includes the
+    quoted original message, so include the quote in the new body to keep it.
+
+    Args:
+        current_user: Amplify user identifier
+        mailbox_email: Email address of the shared mailbox (e.g. support@example.com)
+        draft_id: Graph API message ID of the draft to edit
+        subject: New subject
+        body: New body content (markdown is converted to HTML when content_type is 'html')
+        content_type: Content type of body ('text' or 'html')
+        to_recipients: New list of primary recipient email addresses ([] clears)
+        cc_recipients: New list of CC recipient email addresses ([] clears)
+        bcc_recipients: New list of BCC recipient email addresses ([] clears)
+        importance: New importance level ('low', 'normal', 'high')
+        access_token: Amplify API access token
+
+    Returns:
+        Dict with message_id, subject, isDraft and updated_fields
+
+    Raises:
+        SharedMessageNotFoundError: If the draft does not exist
+        SharedInboxError: If nothing to change was supplied, the input is invalid, the
+            message is not a draft, or the update fails
+    """
+    if not isinstance(mailbox_email, str) or "@" not in mailbox_email:
+        raise SharedInboxError("mailbox_email is required")
+    if not isinstance(draft_id, str) or not draft_id.strip():
+        raise SharedInboxError("draft_id is required")
+    mailbox_email = mailbox_email.strip()
+    draft_id = draft_id.strip()
+
+    payload: Dict = {}
+    updated_fields: List[str] = []
+
+    if subject is not None:
+        payload["subject"] = subject
+        updated_fields.append("subject")
+
+    if body is not None:
+        use_html = (content_type or "html").lower() == "html"
+        if use_html and body and not body.lstrip().startswith("<"):
+            body = markdown_to_html(body)
+        payload["body"] = {"contentType": "HTML" if use_html else "Text", "content": body}
+        updated_fields.append("body")
+
+    for field_name, graph_name, addresses in (
+        ("to_recipients", "toRecipients", to_recipients),
+        ("cc_recipients", "ccRecipients", cc_recipients),
+        ("bcc_recipients", "bccRecipients", bcc_recipients),
+    ):
+        if addresses is None:
+            continue
+        if not isinstance(addresses, list):
+            raise SharedInboxError(f"{field_name} must be a list of email addresses")
+        for addr in addresses:
+            if not isinstance(addr, str) or "@" not in addr:
+                raise SharedInboxError(f"Invalid email address format: {addr}")
+        payload[graph_name] = [{"emailAddress": {"address": addr}} for addr in addresses]
+        updated_fields.append(field_name)
+
+    if importance is not None:
+        normalized_importance = str(importance).strip().lower()
+        if normalized_importance not in ["low", "normal", "high"]:
+            raise SharedInboxError("Invalid importance level")
+        payload["importance"] = normalized_importance
+        updated_fields.append("importance")
+
+    if not payload:
+        raise SharedInboxError(
+            "No changes supplied: provide at least one of subject, body, "
+            "to_recipients, cc_recipients, bcc_recipients or importance"
+        )
+
+    try:
+        session = get_ms_graph_session(current_user, integration_name, access_token)
+        url = (
+            f"{GRAPH_ENDPOINT}/users/{quote(mailbox_email, safe='@')}"
+            f"/messages/{quote(draft_id, safe='')}"
+        )
+
+        # Only drafts can be edited; check before patching. Both calls send the
+        # immutable-id header because the draft id we hand out is an immutable id.
+        check = session.get(
+            url, params={"$select": "id,isDraft,subject"}, headers=_IMMUTABLE_ID_HEADER
+        )
+        if not check.ok:
+            _handle_graph_error(check)
+        existing = check.json()
+        if existing.get("isDraft") is not True:
+            raise SharedInboxError("This message is not a draft; only drafts can be edited")
+
+        response = session.patch(url, json=payload, headers=_IMMUTABLE_ID_HEADER)
+        if not response.ok:
+            _handle_graph_error(response)
+
+        try:
+            updated = response.json() or {}
+        except ValueError:
+            updated = {}
+
+        return {
+            "message_id": updated.get("id") or existing.get("id") or draft_id,
+            "subject": updated.get("subject", payload.get("subject", existing.get("subject"))),
+            "isDraft": True,
+            "updated_fields": updated_fields,
+        }
+
+    except requests.RequestException as e:
+        raise SharedInboxError(f"Network error updating shared mailbox draft: {str(e)}")
 
 
 def delete_shared_mailbox_draft(
