@@ -12,6 +12,7 @@ consolidation_bucket_name = os.environ["S3_CONSOLIDATION_BUCKET_NAME"]
 
 PPTX_TEMPLATES = "powerPointTemplates"
 
+from powerpoints.template_validation import check_template_object
 from pycommon.logger import getLogger
 from pycommon.decorators import required_env_vars, track_execution
 from pycommon.dal.providers.aws.resource_perms import DynamoDBOperation
@@ -42,6 +43,9 @@ def handle_pptx_upload(event, context):
             continue
 
         template_name = object_key.replace("powerPointTemplates/", "")
+
+        # Report-only: logs what pandoc cannot use from this template; never blocks registration.
+        check_template_object(s3_client, bucket_name, object_key, template_name, logger)
 
         try:
             obj_head = s3_client.head_object(Bucket=bucket_name, Key=object_key)

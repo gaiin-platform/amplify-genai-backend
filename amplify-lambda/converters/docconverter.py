@@ -424,6 +424,10 @@ def handler(event, context):
                 continue
 
             logger.info("Converted %s %s to %s (dropped: %s)", input_bucket, safe_key, output_file.name, info or "nothing")
+            if template_path and "template" in info:
+                logger.warning(
+                    "PowerPoint template '%s' could not be used and the default style was applied instead; "
+                    "see docs/powerpoint-templates.md", sanitize_surrogates(template_name))
 
             output_key = f"conversion/output/{email}/{unique_uuid}.{fmat}"
             safe_output_key = sanitize_surrogates(output_key)

@@ -131,6 +131,7 @@ Refer to the following documentation for additional information:
 - [AWS DynamoDB Developer Guide](https://docs.aws.amazon.com/dynamodb/latest/developerguide/Introduction.html)
 - [AWS S3 Developer Guide](https://docs.aws.amazon.com/AmazonS3/latest/dev/Welcome.html)
 - [Auth0 Documentation](https://auth0.com/docs)
+- [PowerPoint templates: required layouts, how to build one, and upload validation](../docs/powerpoint-templates.md)
 
 ## Contributing
 
