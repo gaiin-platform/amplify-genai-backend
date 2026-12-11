@@ -383,6 +383,9 @@ jobs:
           STACK: ${{ steps.cs.outputs.stack }}
           TEST: ${{ steps.cs.outputs.test }}
           AUTO_EXECUTE_VAR: ${{ vars.AUTO_EXECUTE_CHANGESETS }}
+          # Only tested for being non-empty, never printed. It exists to catch the switch having
+          # been created as a Secret, which this workflow cannot read as a variable.
+          AUTO_EXECUTE_SECRET: ${{ secrets.AUTO_EXECUTE_CHANGESETS }}
         run: |
           set -euo pipefail
           mkdir -p plan-out
@@ -419,6 +422,11 @@ jobs:
           # Automatic execution needs all of: the switch is on, this is a run from dev, and no
           # manual service changed in this run. A manual service (amplify-lambda today) is deployed
           # by hand, and the services after it depend on it, so a person decides the order.
+          if [ "$AUTO_EXECUTE_VAR" != "true" ] && [ -n "${AUTO_EXECUTE_SECRET:-}" ]; then
+            echo "::warning title=AUTO_EXECUTE_CHANGESETS is a Secret, not a Variable::Automatic execution is OFF. The switch exists as a secret on this Environment, but only a Variable named AUTO_EXECUTE_CHANGESETS with the value true turns it on. Create it with: gh variable set AUTO_EXECUTE_CHANGESETS --env development --body true (after the role setup in docs/deployment-pipeline.md), and delete the secret."
+          elif [ -n "${AUTO_EXECUTE_VAR:-}" ] && [ "$AUTO_EXECUTE_VAR" != "true" ]; then
+            echo "::warning title=AUTO_EXECUTE_CHANGESETS is not exactly true::Automatic execution is OFF. The variable is set to '${AUTO_EXECUTE_VAR:0:20}'; only the exact value true turns it on."
+          fi
           auto=off
           if [ "$AUTO_EXECUTE_VAR" = "true" ] && [ "$TEST" != "true" ]; then
             if [ -n "$MANUAL_SERVICES" ]; then
