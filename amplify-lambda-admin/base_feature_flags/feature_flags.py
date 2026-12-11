@@ -47,3 +47,5 @@ FEATURE_FLAGS = {
     "newUi": False,
     "amplifyHelper": False,
 }
+
+# (throwaway CI check for admin PR validation; this PR is closed without merging)
