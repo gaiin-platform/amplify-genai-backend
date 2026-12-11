@@ -9,6 +9,7 @@ from integrations.o365.attachment_staging import (
     stage_attachment_in_s3,
     staged_attachment_note,
 )
+from integrations.o365.graph_path import encode_path_id
 
 from pycommon.logger import getLogger
 
@@ -174,7 +175,7 @@ def get_shared_mailbox_message(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/users/{mailbox_email}/messages/{message_id}"
+        url = f"{GRAPH_ENDPOINT}/users/{mailbox_email}/messages/{encode_path_id(message_id)}"
 
         if include_body:
             select_fields = "id,subject,body,from,toRecipients,ccRecipients,bccRecipients,receivedDateTime,hasAttachments,importance,isRead,isDraft,conversationId,bodyPreview"
@@ -212,7 +213,7 @@ def get_shared_mailbox_attachments(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/users/{mailbox_email}/messages/{message_id}/attachments"
+        url = f"{GRAPH_ENDPOINT}/users/{mailbox_email}/messages/{encode_path_id(message_id)}/attachments"
         params = {"$select": "id,name,contentType,size,isInline,lastModifiedDateTime"}
         response = session.get(url, params=params, headers=_IMMUTABLE_ID_HEADER)
         if not response.ok:
@@ -273,7 +274,7 @@ def download_shared_mailbox_attachment(
         session = get_ms_graph_session(current_user, integration_name, access_token)
 
         metadata_url = (
-            f"{GRAPH_ENDPOINT}/users/{mailbox_email}/messages/{message_id}/attachments/{attachment_id}"
+            f"{GRAPH_ENDPOINT}/users/{mailbox_email}/messages/{encode_path_id(message_id)}/attachments/{encode_path_id(attachment_id)}"
         )
         metadata_response = session.get(metadata_url, headers=_IMMUTABLE_ID_HEADER)
 
@@ -299,8 +300,8 @@ def download_shared_mailbox_attachment(
             # Fetch the bytes server-side (the Lambda holds the Graph session; callers
             # only have an Amplify API key) and always deliver them via S3.
             content_url = (
-                f"{GRAPH_ENDPOINT}/users/{mailbox_email}/messages/{message_id}"
-                f"/attachments/{attachment_id}/$value"
+                f"{GRAPH_ENDPOINT}/users/{mailbox_email}/messages/{encode_path_id(message_id)}"
+                f"/attachments/{encode_path_id(attachment_id)}/$value"
             )
             content_response = session.get(content_url, headers=_IMMUTABLE_ID_HEADER)
 
@@ -708,7 +709,7 @@ def delete_shared_mailbox_draft(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/users/{mailbox_email}/messages/{message_id}"
+        url = f"{GRAPH_ENDPOINT}/users/{mailbox_email}/messages/{encode_path_id(message_id)}"
         response = session.delete(url)
 
         if response.status_code == 204:
@@ -747,7 +748,7 @@ def move_shared_mailbox_message(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/users/{mailbox_email}/messages/{message_id}/move"
+        url = f"{GRAPH_ENDPOINT}/users/{mailbox_email}/messages/{encode_path_id(message_id)}/move"
         payload = {"destinationId": destination_folder_id}
         response = session.post(url, json=payload, headers=_IMMUTABLE_ID_HEADER)
         if not response.ok:
@@ -790,7 +791,7 @@ def add_shared_mailbox_draft_attachment(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/users/{mailbox_email}/messages/{message_id}/attachments"
+        url = f"{GRAPH_ENDPOINT}/users/{mailbox_email}/messages/{encode_path_id(message_id)}/attachments"
         payload = {
             "@odata.type": "#microsoft.graph.fileAttachment",
             "name": name,
