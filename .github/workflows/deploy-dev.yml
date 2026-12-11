@@ -501,6 +501,11 @@ jobs:
             exit 1
           }
 
+          # The stack's last update time before executing. A change set is removed by CloudFormation
+          # once it has been executed, so the stack is what proves this execution happened.
+          updated_before="$(aws cloudformation describe-stacks --stack-name "$STACK" \
+                              --query 'Stacks[0].LastUpdatedTime' --output text 2>/dev/null || echo "")"
+
           aws cloudformation execute-change-set --stack-name "$STACK" --change-set-name "$CS" \
             || fail "CloudFormation refused to execute the change set"
 
@@ -509,16 +514,30 @@ jobs:
           aws cloudformation wait stack-update-complete --stack-name "$STACK"
           stack_status="$(aws cloudformation describe-stacks --stack-name "$STACK" \
                             --query 'Stacks[0].StackStatus' --output text 2>/dev/null || echo UNKNOWN)"
-          exec_status="$(aws cloudformation describe-change-set --stack-name "$STACK" --change-set-name "$CS" \
-                            --query ExecutionStatus --output text 2>/dev/null || echo UNKNOWN)"
+          updated_after="$(aws cloudformation describe-stacks --stack-name "$STACK" \
+                             --query 'Stacks[0].LastUpdatedTime' --output text 2>/dev/null || echo "")"
 
-          if [ "$stack_status" != "UPDATE_COMPLETE" ] || [ "$exec_status" != "EXECUTE_COMPLETE" ]; then
+          # After an execution the change set is normally gone (ChangeSetNotFound). That is not a failure.
+          cs_out="$(aws cloudformation describe-change-set --stack-name "$STACK" --change-set-name "$CS" \
+                      --query ExecutionStatus --output text 2>&1)"
+          cs_rc=$?
+          if [ "$cs_rc" -eq 0 ]; then
+            exec_status="$cs_out"
+          elif printf '%s' "$cs_out" | grep -q "ChangeSetNotFound"; then
+            exec_status=NOT_FOUND
+          else
+            exec_status=UNKNOWN
+          fi
+
+          if ! verdict="$(python3 .github/scripts/analyze_changeset.py execution-verdict \
+                            --stack-status "$stack_status" --change-set "$exec_status" \
+                            --updated-before "$updated_before" --updated-after "$updated_after")"; then
             echo "::group::Failed stack events for ${STACK}"
             aws cloudformation describe-stack-events --stack-name "$STACK" --max-items 100 \
               --query "StackEvents[?contains(ResourceStatus, 'FAILED')].[Timestamp,LogicalResourceId,ResourceStatusReason]" \
               --output text | head -20 || true
             echo "::endgroup::"
-            fail "stack status ${stack_status}, change set status ${exec_status}. See the job log for the failed events"
+            fail "${verdict}. See the job log for the failed events"
           fi
           mark complete
 
