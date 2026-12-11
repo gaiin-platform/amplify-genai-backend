@@ -933,7 +933,7 @@ def update_range_handler(current_user, data):
             },
             "filter_query": {
                 "type": "string",
-                "description": "OData filter query. If start_date, end_date, and/or focused_only are also provided, this is ANDed together with the clauses they generate (may be too complex for the Graph API if all are combined — see start_date/end_date/focused_only for a simpler alternative).",
+                "description": "OData $filter query. Date/time literals MUST be ISO 8601 with a timezone, in the form yyyy-MM-ddTHH:mm:ssZ or yyyy-MM-ddTHH:mm:ss+HH:mm (the colon in the offset is required), e.g. receivedDateTime ge 2026-08-16T13:33:00Z or receivedDateTime ge 2026-08-16T08:33:00-05:00; do not put quotes around them. Prefer start_date/end_date for date ranges. If start_date, end_date, and/or focused_only are also provided, this is ANDed together with the clauses they generate (may be too complex for the Graph API if all are combined — see start_date/end_date/focused_only for a simpler alternative).",
             },
             "include_body": {
                 "type": "boolean",
@@ -2833,7 +2833,10 @@ def delete_attachment_handler(current_user, data):
     parameters={
         "type": "object",
         "properties": {
-            "search_query": {"type": "string", "description": "Search query"},
+            "search_query": {
+                "type": "string",
+                "description": "Search query: plain keywords, or KQL-style field filters (from:, to:, subject:, received:). For received: use ISO 8601 dates or date-times, e.g. received:>=2026-08-16 or received:>=2026-08-16T08:33:00-05:00 (offset with a colon, or Z for UTC).",
+            },
             "folder_id": {
                 "type": "string",
                 "description": "Optional folder ID to search within a specific folder only",
