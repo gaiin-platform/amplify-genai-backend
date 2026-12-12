@@ -1,0 +1,33 @@
+# LOCAL DEVELOPMENT ONLY: DynamoDB (doc pointers) and S3 (the files) in Docker.
+# Nothing here touches AWS.
+#   docker compose up -d       start
+#   docker compose down        stop (your local docs are kept)
+#   docker compose down -v     stop and wipe all local docs
+services:
+  dynamodb:
+    image: amazon/dynamodb-local:2.5.4
+    container_name: amplify-docs-dynamodb
+    command: ["-jar", "DynamoDBLocal.jar", "-sharedDb", "-dbPath", "/home/dynamodblocal/data"]
+    ports:
+      - "127.0.0.1:8000:8000"   # reachable from this machine only
+    volumes:
+      - docs-dynamodb-data:/home/dynamodblocal/data
+    user: root                  # the image's default user can't write to a fresh volume
+
+  s3:
+    # Stands in for the shared consolidation bucket. Supports bucket versioning
+    # (dev_server.py turns it on) and keeps files on the volume across restarts.
+    image: adobe/s3mock:5.2.3
+    container_name: amplify-docs-s3
+    environment:
+      COM_ADOBE_TESTING_S3MOCK_STORE_ROOT: /s3mockroot
+      COM_ADOBE_TESTING_S3MOCK_STORE_RETAIN_FILES_ON_EXIT: "true"
+      COM_ADOBE_TESTING_S3MOCK_STORE_INITIAL_BUCKETS: amplify-docs-local
+    ports:
+      - "127.0.0.1:9090:9090"   # reachable from this machine only
+    volumes:
+      - docs-s3-data:/s3mockroot
+
+volumes:
+  docs-dynamodb-data:
+  docs-s3-data:
