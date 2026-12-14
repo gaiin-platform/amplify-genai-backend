@@ -25,7 +25,7 @@ numpy==2.2.1
     # via pgvector
 openai==2.5.0
     # via -r requirements.in
-pgvector==0.4.1
+pgvector==0.5.1
     # via -r requirements.in
 psycopg2-binary==2.9.10
     # via -r requirements.in
