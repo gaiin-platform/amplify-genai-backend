@@ -20,8 +20,6 @@ cryptography==50.0.0
     #   -r requirements.in
     #   msal
     #   pyjwt
-ecdsa==0.19.2
-    # via python-jose
 google-api-core==2.25.1
     # via google-api-python-client
 google-api-python-client==2.204.1
@@ -70,15 +68,11 @@ pyyaml==6.0.3
 requests-oauthlib==2.0.0
     # via google-auth-oauthlib
 rsa==4.9.1
-    # via
-    #   google-auth
-    #   python-jose
+    # via google-auth
 s3transfer==0.19.3
     # via boto3
 six==1.17.0
-    # via
-    #   ecdsa
-    #   python-dateutil
+    # via python-dateutil
 typing-inspection==0.4.4
     # via pydantic
 uritemplate==4.2.0
