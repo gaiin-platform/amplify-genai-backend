@@ -19,8 +19,6 @@ httpx==0.28.1
     # via openai
 jiter==0.11.1
     # via openai
-jose==1.0.0
-    # via -r requirements.in
 # numpy>=2.3 ships only manylinux_2_27/2_28 wheels; the python3.11 Lambda build image
 # cannot use them and fails building from source. 2.2.x has manylinux2014 wheels.
 numpy==2.2.6
