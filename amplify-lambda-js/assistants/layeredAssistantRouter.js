@@ -66,9 +66,41 @@ async function getLayeredAssistantById(assistantId) {
 // ── Access checks ─────────────────────────────────────────────────────────────
 
 /**
- * Personal LA: caller is the owner, OR they have "read" access via the
- * object permissions system (shares), OR they have access via the LA's
- * published standalone path (public / accessTo.users / accessTo.amplifyGroups).
+ * True when the caller holds an object-access "read" grant on this layered assistant.
+ * The grant is written when an owner allows requests (availableOnRequest) and the caller
+ * requests access. Shares are otherwise not used for layered assistants, so this is only the
+ * last resort after the owner and published-path checks.
+ */
+async function hasObjectAccessGrant(assistantId, user, token) {
+    try {
+        const response = await fetch(objectPermissionsEndpoint, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({
+                data: {
+                    dataSources: {
+                        [assistantId]: "read",
+                    },
+                },
+            }),
+        });
+
+        const responseBody = await response.json();
+        const statusCode = responseBody.statusCode || undefined;
+        return response.status === 200 && statusCode === 200;
+    } catch (err) {
+        logger.error(`Error checking object permissions for personal LA ${assistantId} (user ${user}):`, err);
+        return false;
+    }
+}
+
+/**
+ * Personal LA: caller is the owner, OR they have access via the LA's published
+ * standalone path (public / accessTo.users / accessTo.amplifyGroups), OR — as a last
+ * resort — they hold an object-access "read" grant (request access).
  */
 async function canAccessPersonal(item, user, token) {
     // Owner always has access
@@ -76,31 +108,6 @@ async function canAccessPersonal(item, user, token) {
 
     const assistantId = item.assistantId;
     if (!assistantId) return false;
-
-    // disabling shares for now
-    // Check object permissions — explicit shares grant "read" access
-    // try {
-    //     const response = await fetch(objectPermissionsEndpoint, {
-    //         method: "POST",
-    //         headers: {
-    //             "Content-Type": "application/json",
-    //             Authorization: `Bearer ${token}`,
-    //         },
-    //         body: JSON.stringify({
-    //             data: {
-    //                 dataSources: {
-    //                     [assistantId]: "read",
-    //                 },
-    //             },
-    //         }),
-    //     });
-
-    //     const responseBody = await response.json();
-    //     const statusCode = responseBody.statusCode || undefined;
-    //     if (response.status === 200 && statusCode === 200) return true;
-    // } catch (err) {
-    //     logger.error("Error checking object permissions for personal LA:", err);
-    // }
 
     // Check standalone path access — if the LA is published at an astPath,
     // honour the lookup table's public / accessTo.users / accessTo.amplifyGroups.
@@ -133,12 +140,16 @@ async function canAccessPersonal(item, user, token) {
         logger.error("Error checking standalone path access for personal LA:", err);
     }
 
+    // Last resort: an explicit object-access grant (request access), no published path needed.
+    if (await hasObjectAccessGrant(assistantId, user, token)) return true;
+
     logger.warn(`User ${user} denied access to personal LA ${assistantId}`);
     return false;
 }
 
 /**
- * Group LA: caller must be a member of the group that owns this LA.
+ * Group LA: caller must be a member of the group that owns this LA, or — as a last resort —
+ * hold an object-access "read" grant (request access).
  * Membership rules live in groupMembership.js (shared with userDefinedAssistants.js).
  */
 async function canAccessGroup(item, user, token) {
@@ -147,7 +158,8 @@ async function canAccessGroup(item, user, token) {
         logger.warn("Group LA has no groupId stored:", item.assistantId);
         return false;
     }
-    return isMemberOfGroup(user, groupId, token);
+    if (await isMemberOfGroup(user, groupId, token)) return true;
+    return hasObjectAccessGrant(item.assistantId, user, token);
 }
 
 // ── Status helpers ─────────────────────────────────────────────────────────────

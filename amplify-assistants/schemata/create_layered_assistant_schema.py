@@ -49,6 +49,10 @@ create_layered_assistant_schema = {
             "items": {"type": "string"},
             "description": "Category list for AI conversation analysis. Only used when supportConvAnalysis is true.",
         },
+        "availableOnRequest": {
+            "type": "boolean",
+            "description": "Whether other users may request chat permission for this layered assistant (via /assistant/request_access).",
+        },
     },
     "required": ["name", "rootNode"],
 }
