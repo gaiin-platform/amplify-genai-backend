@@ -225,6 +225,8 @@ functions:
           path: /embedding/terminate
           method: post
           cors: true
+    environment:
+      EMBEDDING_CHUNKS_INDEX_QUEUE: !ImportValue "${sls:stage}-EmbeddingChunksIndexQueueUrl"
 
   get_embedding_status:
     handler: embedding.get_embedding_status
