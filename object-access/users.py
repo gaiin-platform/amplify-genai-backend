@@ -1,12 +1,11 @@
 import json
 import os
-import jose
+import jwt
 from pycommon import required_env_vars
 from pycommon.exceptions import ClaimException
 from pycommon.dal import DAL, Backend, UserABC
 from pycommon.dal.errors import NotFound
 from pycommon.dal.providers.aws.resource_perms import DynamoDBOperation
-from jose import jwt
 import pycommon.dal.providers.aws
 
 dal = DAL(Backend.AWS)
@@ -254,14 +253,25 @@ def create_or_update_user(event, context):
         if not key:
             return {"statusCode": 401, "body": "Unauthorized: No matching key found"}
 
-        # validate the token
+        # validate the token. The key is pinned to RS256 so a JWKS entry can never be
+        # used with another algorithm (e.g. as an HMAC secret). Audience is checked
+        # below instead of by PyJWT: Cognito access tokens carry no 'aud' claim and
+        # PyJWT would reject them if an audience were passed.
+        signing_key = jwt.PyJWK.from_dict(key, algorithm="RS256").key
         payload = jwt.decode(
             token,
-            key,
+            signing_key,
             algorithms=pycommon.authz.ALGORITHMS,
-            audience=oauth_audience,
             issuer=base_url,
+            options={"verify_aud": False},
         )
+
+        # If the token carries an 'aud' claim, it must include our audience.
+        token_aud = payload.get("aud")
+        if token_aud is not None:
+            audiences = [token_aud] if isinstance(token_aud, str) else list(token_aud)
+            if oauth_audience not in audiences:
+                raise ClaimException("Invalid audience")
 
         # Check if request specifies which field to use as immutable_id
         body = json.loads(event.get("body", "{}"))
@@ -301,9 +311,7 @@ def create_or_update_user(event, context):
 
     except (
         ClaimException,
-        jose.JWTError,
-        jose.ExpiredSignatureError,
-        jose.exceptions.JWTClaimsError,
+        jwt.PyJWTError,
     ) as e:
         logger.error(f"Token error: {str(e)}")
         return {"statusCode": 401, "body": json.dumps({"message": f"Unauthorized: {str(e)}"})}
