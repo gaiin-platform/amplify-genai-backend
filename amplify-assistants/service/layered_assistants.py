@@ -88,7 +88,7 @@ def _delete_permissions(object_id, principal_id):
         )
 
 
-DATA_FIELDS = ("isPublished", "model", "trackConversations", "supportConvAnalysis", "analysisCategories", "astIcon")
+DATA_FIELDS = ("isPublished", "model", "trackConversations", "supportConvAnalysis", "analysisCategories", "astIcon", "availableOnRequest")
 
 
 def _hoist_data_fields(item: dict) -> dict:

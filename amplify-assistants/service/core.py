@@ -2076,8 +2076,72 @@ def update_assistant_alias_by_type(assistant_public_id, new_id, version, alias_t
 
 
 
+# Layered Assistants live in their own table and use their own ID prefixes
+# (kept in sync with layered_assistants.py and layeredAssistantRouter.js).
+LAYERED_ASSISTANT_ID_PREFIXES = ("astr/", "astgr/")
+
+
+def _request_layered_assistant_access(dynamodb, object_access_table, assistant_id, current_user):
+    """
+    Grant the caller read access to a Layered Assistant (personal astr/ or group astgr/) that
+    its owner has made available on request. The grant is a single object-access row; the JS
+    layered router and dual retrieval honour it as a last resort after the owner, published-path
+    and (for group assistants) group-membership checks.
+    """
+    try:
+        layered_table = dynamodb.Table(os.environ["LAYERED_ASSISTANTS_DYNAMODB_TABLE"])
+        layered = layered_table.get_item(Key={"assistantId": assistant_id}).get("Item")
+
+        if not layered:
+            return {
+                "success": False,
+                "message": f"Assistant not found: {assistant_id}",
+            }
+
+        if not (layered.get("data") or {}).get("availableOnRequest"):
+            logger.warning("Layered assistant is not available for public request: %s", assistant_id)
+            return {
+                "success": False,
+                "message": f"Assistant is not available for public request: {assistant_id}",
+            }
+
+        # Never replace an existing row: the owner (or group system user) already holds an
+        # "owner" row, and a read grant would downgrade it. An existing row means the caller
+        # already has access, so a failed condition is treated as success.
+        try:
+            object_access_table.put_item(
+                Item={
+                    "object_id": assistant_id,
+                    "principal_id": current_user,
+                    "principal_type": "user",
+                    "object_type": "layered_assistant",
+                    "permission_level": "read",
+                    "policy": None,
+                },
+                ConditionExpression="attribute_not_exists(principal_id)",
+            )
+            logger.info("Granted read access on layered assistant %s to %s", assistant_id, current_user)
+        except ClientError as e:
+            if e.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                raise
+            logger.info("User %s already has access to layered assistant %s", current_user, assistant_id)
+
+        return {
+            "success": True,
+            "message": f"Assistant id is now available for chat requests via api access: {assistant_id}",
+        }
+
+    except Exception as e:
+        logger.error("Error requesting layered assistant access: %s", str(e))
+        return {
+            "success": False,
+            "message": f"Error verifying assistant id: {str(e)}",
+        }
+
+
 @required_env_vars({
     "ASSISTANTS_DYNAMODB_TABLE": [DynamoDBOperation.QUERY],
+    "LAYERED_ASSISTANTS_DYNAMODB_TABLE": [DynamoDBOperation.GET_ITEM],
     "OBJECT_ACCESS_DYNAMODB_TABLE": [DynamoDBOperation.PUT_ITEM],
     "ASSISTANTS_ALIASES_DYNAMODB_TABLE": [DynamoDBOperation.PUT_ITEM],
 })
@@ -2089,6 +2153,11 @@ def request_assistant_to_public_ast(event, context, current_user, name, data):
     dynamodb = boto3.resource("dynamodb")
     assistants_table = dynamodb.Table(os.environ["ASSISTANTS_DYNAMODB_TABLE"])
     object_access_table = dynamodb.Table(os.environ.get("OBJECT_ACCESS_DYNAMODB_TABLE"))
+
+    if isinstance(assistant_id, str) and assistant_id.startswith(LAYERED_ASSISTANT_ID_PREFIXES):
+        return _request_layered_assistant_access(
+            dynamodb, object_access_table, assistant_id, current_user
+        )
 
     try:
         # First, find the current version of the assistant
@@ -2158,11 +2227,6 @@ def request_assistant_to_public_ast(event, context, current_user, name, data):
             "success": False,
             "message": f"Error verifying assistant id: {str(e)}",
         }
-
-
-# Layered Assistants live in their own table and use their own ID prefixes
-# (kept in sync with layered_assistants.py and layeredAssistantRouter.js).
-LAYERED_ASSISTANT_ID_PREFIXES = ("astr/", "astgr/")
 
 
 @required_env_vars({

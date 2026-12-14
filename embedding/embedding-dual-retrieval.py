@@ -815,6 +815,27 @@ def assistant_owns_datasources(assistant_public_id, data_source_ids):
         return owned, list(data_source_ids)
 
 
+def _has_object_access_grant(object_id, current_user):
+    """
+    True when current_user holds an object-access grant (read/write/owner) on object_id.
+    Used as a last resort for Layered Assistants: a caller who requested access
+    (availableOnRequest) has a grant but no published-path entry.
+    """
+    try:
+        table = boto3.resource("dynamodb").Table(object_access_table)
+        response = table.query(
+            KeyConditionExpression=Key("object_id").eq(object_id)
+            & Key("principal_id").eq(current_user)
+        )
+        return any(
+            item.get("permission_level") in permission_levels
+            for item in response.get("Items", [])
+        )
+    except Exception as e:
+        logger.error(f"Error checking object access grant for {object_id}: {str(e)}")
+        return False
+
+
 def classify_ast_src_ids_by_access(raw_ast_src_ids, current_user, token):
     """
     For each ast key → datasource list decide whether the current user can read
@@ -898,8 +919,11 @@ def classify_ast_src_ids_by_access(raw_ast_src_ids, current_user, token):
         try:
             if layered_ast_id:
                 # ── LAYERED PATH ───────────────────────────────────────────────
-                # Gate 1: user access via the Layered Assistant's published path.
+                # Gate 1: user access via the Layered Assistant's published path (or a request-access grant).
                 has_access, _ = _check_user_has_ast_path_access(lookup_table, layered_ast_id, current_user, token)
+                if not has_access:
+                    # Last resort: a request-access grant on the layered assistant (no published path needed).
+                    has_access = _has_object_access_grant(layered_ast_id, current_user)
 
                 if has_access:
                     # Gate 2: verify the leaf assistant actually owns the datasources
