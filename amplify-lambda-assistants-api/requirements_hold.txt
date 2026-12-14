@@ -27,7 +27,7 @@ ecdsa==0.19.2
     # via python-jose
 google-api-core==2.24.0
     # via google-api-python-client
-google-api-python-client==2.157.0
+google-api-python-client==2.204.1
     # via -r requirements.in
 google-auth==2.37.0
     # via
