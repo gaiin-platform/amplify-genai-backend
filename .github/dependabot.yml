@@ -40,6 +40,8 @@ updates:
         update-types: ["version-update:semver-major"]
       - dependency-name: rsa               # google-auth: <5
         update-types: ["version-update:semver-major"]
+      - dependency-name: numpy             # embedding (python3.11 build image): 2.3+ has no manylinux2014 wheel
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
     groups:
       pip-minor-patch:
         update-types: [minor, patch]
