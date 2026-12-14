@@ -2105,17 +2105,26 @@ def _request_layered_assistant_access(dynamodb, object_access_table, assistant_i
                 "message": f"Assistant is not available for public request: {assistant_id}",
             }
 
-        object_access_table.put_item(
-            Item={
-                "object_id": assistant_id,
-                "principal_id": current_user,
-                "principal_type": "user",
-                "object_type": "layered_assistant",
-                "permission_level": "read",
-                "policy": None,
-            }
-        )
-        logger.info("Granted read access on layered assistant %s to %s", assistant_id, current_user)
+        # Never replace an existing row: the owner (or group system user) already holds an
+        # "owner" row, and a read grant would downgrade it. An existing row means the caller
+        # already has access, so a failed condition is treated as success.
+        try:
+            object_access_table.put_item(
+                Item={
+                    "object_id": assistant_id,
+                    "principal_id": current_user,
+                    "principal_type": "user",
+                    "object_type": "layered_assistant",
+                    "permission_level": "read",
+                    "policy": None,
+                },
+                ConditionExpression="attribute_not_exists(principal_id)",
+            )
+            logger.info("Granted read access on layered assistant %s to %s", assistant_id, current_user)
+        except ClientError as e:
+            if e.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                raise
+            logger.info("User %s already has access to layered assistant %s", current_user, assistant_id)
 
         return {
             "success": True,
