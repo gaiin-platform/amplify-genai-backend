@@ -515,7 +515,9 @@ def add_assistant_path(event, context, current_user, name, data):
     # They arrive in the assistantId field — detect by prefix and skip
     # the normal version-bump / alias logic.
     if assistant_id.startswith("astr/") or assistant_id.startswith("astgr/"):
-        return _add_layered_ast_path(assistant_id, ast_path, is_public, access_to, current_user, access_token)
+        # Use the validated user list (emails and group system IDs), not the raw request value.
+        validated_access_to = {**access_to, "users": users}
+        return _add_layered_ast_path(assistant_id, ast_path, is_public, validated_access_to, current_user, access_token)
 
     logger.info("Adding path '%s' to assistant '%s'", ast_path, assistant_id)
 
