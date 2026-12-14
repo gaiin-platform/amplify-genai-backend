@@ -519,8 +519,8 @@ def execute_custom_auto(event, context, current_user, name, data):
     },
 )
 @required_env_vars({
-    "JOBS_DYNAMODB_TABLE": [DynamoDBOperation.GET_ITEM],
-    "S3_JOBS_BUCKET": [S3Operation.GET_OBJECT],
+    "JOB_STATUS_TABLE": [DynamoDBOperation.GET_ITEM],
+    "JOB_RESULTS_BUCKET": [S3Operation.GET_OBJECT],
 })
 @validated("get_result")
 def get_job_result(event, context, current_user, name, data):
@@ -538,8 +538,8 @@ def get_job_result(event, context, current_user, name, data):
 
 
 @required_env_vars({
-    "JOBS_DYNAMODB_TABLE": [DynamoDBOperation.UPDATE_ITEM, DynamoDBOperation.PUT_ITEM],
-    "S3_JOBS_BUCKET": [S3Operation.PUT_OBJECT],
+    "JOB_STATUS_TABLE": [DynamoDBOperation.UPDATE_ITEM, DynamoDBOperation.PUT_ITEM],
+    "JOB_RESULTS_BUCKET": [S3Operation.PUT_OBJECT],
 })
 @validated("set_result")
 def update_job_result(event, context, current_user, name, data):
