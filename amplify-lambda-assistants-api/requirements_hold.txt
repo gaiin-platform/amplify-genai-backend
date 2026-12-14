@@ -86,7 +86,7 @@ pydantic-core==2.27.2
     # via pydantic
 pyparsing==3.2.1
     # via httplib2
-python-dateutil==2.9.0.post0
+python-dateutil==4.0.0
     # via botocore
 python-dotenv==1.2.2
     # via -r requirements.in

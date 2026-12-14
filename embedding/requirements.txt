@@ -48,6 +48,6 @@ boto3==1.43.118
 botocore==1.43.118
 s3transfer==0.19.3
 jmespath==1.1.0
-python-dateutil==2.9.0.post0
+python-dateutil==4.0.0
 six==1.17.0
 urllib3==2.8.0
