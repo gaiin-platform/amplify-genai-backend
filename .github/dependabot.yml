@@ -27,6 +27,19 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    # Major bumps of pins that boto3/botocore or google-auth cap below the next
+    # major make pip fail to resolve. Update these by hand with their parent.
+    ignore:
+      - dependency-name: python-dateutil   # botocore: <3
+        update-types: ["version-update:semver-major"]
+      - dependency-name: jmespath          # boto3/botocore: <2
+        update-types: ["version-update:semver-major"]
+      - dependency-name: urllib3           # botocore: <3
+        update-types: ["version-update:semver-major"]
+      - dependency-name: cachetools        # google-auth: <6
+        update-types: ["version-update:semver-major"]
+      - dependency-name: rsa               # google-auth: <5
+        update-types: ["version-update:semver-major"]
     groups:
       pip-minor-patch:
         update-types: [minor, patch]
