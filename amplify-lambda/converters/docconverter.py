@@ -197,11 +197,19 @@ date: {formatted_date}
         ExpiresIn=3600,
     )
 
+    # A warning marker (written before the output) tells the client the file was produced
+    # but something the user asked for, such as the template, was not applied.
+    warning_presigned_url = s3_client.generate_presigned_url(
+        "get_object",
+        Params={"Bucket": consolidation_bucket_name, "Key": f"conversion/output/{user}/{unique_uuid}.warning"},
+        ExpiresIn=3600,
+    )
+
     # Create the response
     response = {
         "success": True,
         "message": "Document conversion started",
-        "data": {"url": presigned_url, "errorUrl": error_presigned_url},
+        "data": {"url": presigned_url, "errorUrl": error_presigned_url, "warningUrl": warning_presigned_url},
     }
 
     return response
@@ -326,6 +334,22 @@ def put_conversion_error(email: str, unique_uuid: str, message: str):
         logger.error("Could not write conversion error marker: %s", str(e))
 
 
+def put_conversion_warning(email: str, unique_uuid: str, message: str):
+    """Record a non-fatal problem (e.g. the template was not applied) so the client can tell the user.
+
+    Must be written before the converted file is uploaded: the client stops looking once the file exists.
+    """
+    try:
+        boto3.client("s3").put_object(
+            Body=(message or "Conversion completed with a warning")[:1000].encode("utf-8", errors="replace"),
+            Bucket=os.environ["S3_CONSOLIDATION_BUCKET_NAME"],
+            Key=f"conversion/output/{email}/{unique_uuid}.warning",
+            ContentType="text/plain",
+        )
+    except Exception as e:
+        logger.error("Could not write conversion warning marker: %s", str(e))
+
+
 @required_env_vars({
     "ADDITIONAL_CHARGES_TABLE": [DynamoDBOperation.PUT_ITEM],
 })
@@ -424,10 +448,15 @@ def handler(event, context):
                 continue
 
             logger.info("Converted %s %s to %s (dropped: %s)", input_bucket, safe_key, output_file.name, info or "nothing")
-            if template_path and "template" in info:
+            if template_name and (not template_path or "template" in info):
+                # Either the template could not be downloaded/used at all, or pandoc only
+                # succeeded after the template was dropped. Either way the default style was applied.
                 logger.warning(
-                    "PowerPoint template '%s' could not be used and the default style was applied instead; "
+                    "Template '%s' could not be used and the default style was applied instead; "
                     "see docs/powerpoint-templates.md", sanitize_surrogates(template_name))
+                put_conversion_warning(
+                    email, unique_uuid,
+                    f"The template '{sanitize_surrogates(template_name)}' could not be applied, so the default style was used.")
 
             output_key = f"conversion/output/{email}/{unique_uuid}.{fmat}"
             safe_output_key = sanitize_surrogates(output_key)

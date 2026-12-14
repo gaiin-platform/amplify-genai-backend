@@ -162,12 +162,12 @@ class CheckTemplateObjectTest(unittest.TestCase):
     def test_s3_error_is_swallowed(self):
         s3, logger = Mock(), Mock()
         s3.get_object.side_effect = RuntimeError("denied")
-        self.assertEqual(tv.check_template_object(s3, "b", "k", "x.pptx", logger), [])
+        self.assertIsNone(tv.check_template_object(s3, "b", "k", "x.pptx", logger))
         logger.warning.assert_called_once()
 
     def test_oversized_object_is_not_read(self):
         s3, logger = self.s3_returning(b"x", length=tv.MAX_TEMPLATE_BYTES + 1), Mock()
-        self.assertEqual(tv.check_template_object(s3, "b", "k", "x.pptx", logger), [])
+        self.assertIsNone(tv.check_template_object(s3, "b", "k", "x.pptx", logger))
         logger.warning.assert_not_called()
 
 
@@ -186,7 +186,44 @@ class HandlerUsesValidationTest(unittest.TestCase):
     def test_validation_failure_does_not_block_registration(self):
         self.s3.get_object.side_effect = RuntimeError("no GetObject permission")
         self.core.handle_pptx_upload(upload_event("a.pptx"), None)
-        self.assertEqual(self.table.put_item.call_args.kwargs["Item"]["data"][0]["name"], "a.pptx")
+        entry = self.table.put_item.call_args.kwargs["Item"]["data"][0]
+        self.assertEqual(entry["name"], "a.pptx")
+        self.assertNotIn("validationProblems", entry)  # not checked, so nothing is claimed either way
+
+    def test_problems_are_stored_with_the_template_for_the_admin_list(self):
+        self.s3.get_object.return_value = {"ContentLength": 10, "Body": io.BytesIO(b"not a pptx")}
+        self.core.handle_pptx_upload(upload_event("Bad Template.pptx"), None)
+        entry = self.table.put_item.call_args.kwargs["Item"]["data"][0]
+        self.assertEqual(len(entry["validationProblems"]), 1)
+        self.assertIn("not a valid .pptx", entry["validationProblems"][0])
+
+    def test_valid_template_is_stored_with_an_empty_problem_list(self):
+        data = make_pptx()
+        self.s3.get_object.return_value = {"ContentLength": len(data), "Body": io.BytesIO(data)}
+        self.core.handle_pptx_upload(upload_event("good.pptx"), None)
+        entry = self.table.put_item.call_args.kwargs["Item"]["data"][0]
+        self.assertEqual(entry["validationProblems"], [])
+
+    def test_reupload_refreshes_the_stored_result_even_when_metadata_is_unchanged(self):
+        bad, good = b"not a pptx", make_pptx()
+        self.core.admin_table = FakeTable()
+        for body in (bad, good):
+            self.s3.get_object.return_value = {"ContentLength": len(body), "Body": io.BytesIO(body)}
+            self.core.handle_pptx_upload(upload_event("t.pptx"), None)
+        self.assertEqual(self.core.admin_table.item["data"][0]["validationProblems"], [])
+
+
+class FakeTable:
+    """Minimal single-item table that accepts the handler's conditional writes."""
+
+    def __init__(self):
+        self.item = None
+
+    def get_item(self, Key, **kwargs):
+        return {"Item": self.item} if self.item is not None else {}
+
+    def put_item(self, Item, **kwargs):
+        self.item = Item
 
 
 if __name__ == "__main__":
