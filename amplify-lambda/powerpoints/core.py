@@ -30,8 +30,12 @@ def _error_code(error):
     return getattr(error, "response", {}).get("Error", {}).get("Code")
 
 
-def _register_template(template_name, is_available, amplify_groups):
+def _register_template(template_name, is_available, amplify_groups, validation_problems=None):
     """Add or update one template in the shared list without overwriting concurrent writers.
+
+    ``validation_problems`` is the list from the upload check (empty when the template looks fine),
+    or None when it could not be checked. It is stored as ``validationProblems`` so the admin list
+    can show it; the field is left out when the template was not checked.
 
     All templates live in a single DynamoDB item, so each attempt reads the current item, applies
     the change in memory, and writes it back only if the item is unchanged since the read
@@ -48,17 +52,21 @@ def _register_template(template_name, is_available, amplify_groups):
         for existing_template in existing_templates:
             if (existing_template.get("name") == template_name and
                     existing_template.get("isAvailable", False) == is_available and
-                    existing_template.get("amplifyGroups", []) == amplify_groups):
+                    existing_template.get("amplifyGroups", []) == amplify_groups and
+                    existing_template.get("validationProblems") == validation_problems):
                 logger.info(f"Template {template_name} already processed with same metadata, skipping")
                 return
 
         # Convert list to dict for easy update
         existing_templates_dict = {t["name"]: t for t in existing_templates if isinstance(t, dict) and "name" in t}
-        existing_templates_dict[template_name] = {
+        entry = {
             "name": template_name,
             "isAvailable": is_available,
             "amplifyGroups": amplify_groups,
         }
+        if validation_problems is not None:
+            entry["validationProblems"] = validation_problems
+        existing_templates_dict[template_name] = entry
 
         if item is None:
             condition = {"ConditionExpression": "attribute_not_exists(config_id)"}
@@ -122,8 +130,9 @@ def handle_pptx_upload(event, context):
 
         template_name = object_key.replace("powerPointTemplates/", "")
 
-        # Report-only: logs what pandoc cannot use from this template; never blocks registration.
-        check_template_object(s3_client, bucket_name, object_key, template_name, logger)
+        # Report-only: logs what pandoc cannot use from this template and keeps the result for the
+        # admin list; it never blocks registration. None means the template could not be checked.
+        validation_problems = check_template_object(s3_client, bucket_name, object_key, template_name, logger)
 
         try:
             obj_head = s3_client.head_object(Bucket=bucket_name, Key=object_key)
@@ -150,7 +159,7 @@ def handle_pptx_upload(event, context):
         )
 
         try:
-            _register_template(template_name, is_available, amplify_groups)
+            _register_template(template_name, is_available, amplify_groups, validation_problems)
         except Exception as e:
             logger.error("Error registering template '%s': %s", template_name, str(e))
             failures.append((template_name, e))

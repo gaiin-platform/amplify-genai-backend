@@ -358,6 +358,12 @@ update_admin_config_schema = {
                                         "amplifyGroups": {
                                             "type": "array",
                                             "items": {"type": "string"}
+                                        },
+                                        # Set by the upload check (powerpoints/core.py); the admin list
+                                        # sends it back unchanged when it saves.
+                                        "validationProblems": {
+                                            "type": "array",
+                                            "items": {"type": "string"}
                                         }
                                     },
                                     "required": ["name", "isAvailable", "amplifyGroups"],

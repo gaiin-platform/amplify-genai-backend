@@ -132,7 +132,8 @@ def check_template_object(s3_client, bucket, key, template_name, logger):
     """Download an uploaded template and log a warning describing anything pandoc cannot use.
 
     Best effort and report-only: any failure here is logged and swallowed so it can never stop
-    the template from being registered. Returns the list of problems (empty if none or unchecked).
+    the template from being registered. Returns the list of problems (empty when the template looks
+    fine), or None when the template could not be checked (unreadable, or over the size limit).
     """
     try:
         response = s3_client.get_object(Bucket=bucket, Key=key)
@@ -140,11 +141,11 @@ def check_template_object(s3_client, bucket, key, template_name, logger):
         if size > MAX_TEMPLATE_BYTES:
             logger.info("Not validating template '%s': %d bytes is over the %d byte limit",
                         template_name, size, MAX_TEMPLATE_BYTES)
-            return []
+            return None
         problems = validate_template_bytes(response["Body"].read(MAX_TEMPLATE_BYTES))
     except Exception as e:
         logger.warning("Could not validate PowerPoint template '%s': %s", template_name, str(e))
-        return []
+        return None
 
     if problems:
         logger.warning(
