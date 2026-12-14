@@ -2160,8 +2160,14 @@ def request_assistant_to_public_ast(event, context, current_user, name, data):
         }
 
 
+# Layered Assistants live in their own table and use their own ID prefixes
+# (kept in sync with layered_assistants.py and layeredAssistantRouter.js).
+LAYERED_ASSISTANT_ID_PREFIXES = ("astr/", "astgr/")
+
+
 @required_env_vars({
     "ASSISTANTS_DYNAMODB_TABLE": [DynamoDBOperation.QUERY],
+    "LAYERED_ASSISTANTS_DYNAMODB_TABLE": [DynamoDBOperation.GET_ITEM],
 })
 @validated(op="lookup")
 def validate_assistant_id(event, context, current_user, name, data):
@@ -2169,9 +2175,24 @@ def validate_assistant_id(event, context, current_user, name, data):
     assistant_id = data["assistantId"]
 
     dynamodb = boto3.resource("dynamodb")
-    assistants_table = dynamodb.Table(os.environ["ASSISTANTS_DYNAMODB_TABLE"])
 
     try:
+        if isinstance(assistant_id, str) and assistant_id.startswith(LAYERED_ASSISTANT_ID_PREFIXES):
+            layered_table = dynamodb.Table(os.environ["LAYERED_ASSISTANTS_DYNAMODB_TABLE"])
+            layered = layered_table.get_item(Key={"assistantId": assistant_id}).get("Item")
+            if not layered:
+                logger.warning("Layered assistant not found: %s", assistant_id)
+                return {
+                    "success": False,
+                    "message": f"Assistant not found: {assistant_id}",
+                }
+            logger.info("Assistant id is a valid layered assistant: %s", assistant_id)
+            return {
+                "success": True,
+                "message": f"Assistant id is a valid assistant: {assistant_id}",
+            }
+
+        assistants_table = dynamodb.Table(os.environ["ASSISTANTS_DYNAMODB_TABLE"])
         # First, find the current version of the assistant
         existing_assistant = get_most_recent_assistant_version(
             assistants_table, assistant_id
