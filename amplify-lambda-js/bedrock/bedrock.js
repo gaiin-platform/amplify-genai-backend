@@ -15,6 +15,7 @@ import { addCachePoints, isCachePointRejection } from "./promptCache.js";
 import { shouldRetryBedrockStream, BEDROCK_RETRY_DELAY_MS, MAX_BEDROCK_STREAM_RETRIES } from "./transientErrors.js";
 import { clampToolSchemaLimits } from "./toolSchema.js";
 import { sanitizeOutputConfig } from "./outputConfig.js";
+import { disabledReasoningFields } from "./reasoningConfig.js";
 
 // Re-exported for callers/tests that import it from here.
 export { combineMessages };
@@ -167,21 +168,10 @@ export const chatBedrock = async (chatBody, writable, abortSignal = chatBody.abo
                 logger.info(`Extended thinking enabled with temperature=1.0, budget_tokens=${budget_tokens}, maxTokens=${maxTokens}`);
             }
         } else if (currentModel.supportsReasoning && disableReasoning && !hasTools) {
-            // GPT-5.6 uses the OpenAI reasoning shape on Bedrock Converse. Its
-            // effort value must be a string, including when reasoning is disabled.
-            // Other reasoning-capable Bedrock models retain the legacy shape.
+            // The "off" value is model-specific (GPT-5.6/6: effort "none"; Sonnet 5+: "between_tools",
+            // because Bedrock rejects "disabled" for it; others: "disabled"). See reasoningConfig.js.
             logger.info(`Extended thinking disabled by user (disableReasoning=true)`);
-            if (/^((us|global)\.)?openai\.gpt-(5\.6|6(\.\d+)?)-/i.test(currentModel.id)) {
-                input.additionalModelRequestFields = {
-                    "reasoning": { "effort": "none" }
-                };
-            } else {
-                input.additionalModelRequestFields = {
-                    "reasoning_config": {
-                        "type": "disabled"
-                    }
-                };
-            }
+            input.additionalModelRequestFields = disabledReasoningFields(currentModel.id);
         }
 
         if (currentModel.supportsSystemPrompts) {
