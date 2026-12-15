@@ -254,6 +254,10 @@ export const fillInAssistant = (assistant, assistantBase, layeredAstId = null) =
         },
         description: assistant.description,
 
+        // Read-only view of the creator's instructions. The ordinary-chat router uses it so its
+        // web-search decision can see what the assistant is built to do, not only the chat text.
+        instructions: assistant.instructions,
+
         disclaimer: assistant.disclaimer ?? '',
 
         // The handler below closes over `assistant`, so overriding fields on the
