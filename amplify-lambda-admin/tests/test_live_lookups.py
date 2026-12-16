@@ -101,15 +101,25 @@ def test_slow_load_adds_the_live_parts_under_their_own_keys(stack):
     assert data["webSearchKey"] == {"isEnabled": True, "maskedKey": core.mask_api_key("sk-abcdefghijkl")}
 
 
-def test_slow_load_leaves_out_ops_and_openai_endpoints(stack, monkeypatch):
+def test_slow_load_includes_ops_and_openai_endpoints(stack, monkeypatch):
+    """The classic admin UI saves back whatever list it was given, so these must be the real stored values."""
     called = []
-    monkeypatch.setattr(core, "get_all_op", lambda t: called.append("ops") or {"success": True, "data": []})
+    monkeypatch.setattr(core, "get_all_op", lambda t: called.append("ops") or {"success": True, "data": [{"name": "op1"}]})
     monkeypatch.setattr(core, "get_secret", lambda n, r: called.append(n) or {"s": n})
     monkeypatch.setattr(core, "secret_name_map", {**core.secret_name_map, core.AdminConfigTypes.OPENAI_ENDPOINTS: "openai-secret"})
     data = call("0")["data"]
-    assert "ops" not in data and "openaiEndpoints" not in data
-    assert "ops" not in called and "openai-secret" not in called
+    assert data["openaiEndpoints"] == {"s": "openai-secret"}
+    assert data["ops"] == [{"name": "op1"}]
+    assert "ops" in called and "openai-secret" in called
     assert {"applicationVariables", "applicationSecrets", "supportedModels", "assistantAdminGroups"} <= set(data)
+
+
+def test_slow_load_does_not_read_endpoints_or_ops_for_a_non_admin(stack, monkeypatch):
+    called = []
+    monkeypatch.setattr(core, "get_secret", lambda n, r: called.append(n) or {"s": n})
+    monkeypatch.setattr(core, "secret_name_map", {**core.secret_name_map, core.AdminConfigTypes.OPENAI_ENDPOINTS: "openai-secret"})
+    assert call("0", user="evil@x.edu")["success"] is False
+    assert "openai-secret" not in called
 
 
 def test_slow_load_never_runs_the_lookups_for_a_non_admin(stack):
