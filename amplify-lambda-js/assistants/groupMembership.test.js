@@ -27,6 +27,12 @@ const stubFetch = ({status = 200, body = {success: true, isMember: true}, reject
         return {status, json: async () => body};
     });
 
+// Calls to the amplify-group verify endpoint only. A denied caller on a layered assistant also triggers the
+// object-access "request access" fallback (utilities/can_access_objects), which is a fetch too and not what these
+// tests are about.
+const verifyCalls = (fetchMock) => fetchMock.mock.calls
+    .filter((call) => String(call.arguments[0]).includes('/amplifymin/verify_amp_member')).length;
+
 // ---------------------------------------------------------------------------
 // userInAmplifyGroup: always a real boolean
 // ---------------------------------------------------------------------------
@@ -139,7 +145,7 @@ test('layered group assistant gate: member and public pass, non-member and missi
     stubLayered({layeredItem, group: {group_id: 'g1', members: {alice: 'read'}, amplifyGroups: []}});
     assert.equal(await resolveAs('alice', 'astgr/la'), 'ast/leaf-1');
     assert.equal(await resolveAs('mallory', 'astgr/la'), null);
-    assert.equal(fetchMock.mock.callCount(), 0, 'empty amplifyGroups never triggers a verify call');
+    assert.equal(verifyCalls(fetchMock), 0, 'empty amplifyGroups never triggers a verify call');
 
     mock.restoreAll();
     stubFetch({body: {success: true, isMember: true}});
@@ -179,5 +185,5 @@ test('layered personal assistant standalone path: amplify-group access follows v
     const fetchMock = stubFetch({body: {success: true, isMember: true}});
     stubLayered({layeredItem, lookupItem: {assistantId: 'astr/la', accessTo: {users: []}}});
     assert.equal(await resolveAs('dave', 'astr/la'), null, 'no amplifyGroups on the path');
-    assert.equal(fetchMock.mock.callCount(), 0);
+    assert.equal(verifyCalls(fetchMock), 0, 'no amplifyGroups on the path never triggers a verify call');
 });
