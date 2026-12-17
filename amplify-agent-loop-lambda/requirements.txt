@@ -1,11 +1,11 @@
 git+https://github.com/gaiin-platform/pycommon.git@v0.1.2
 beautifulsoup4
-aws-xray-sdk==2.14.0
-litellm==1.100.4
+aws-xray-sdk==2.16.0
+litellm==1.113.4
 pydantic>=2.10.4
 requests==2.34.2
 jsonschema>=4.24.0
-boto3==1.43.100
+boto3==1.44.23
 python-dotenv>=1.1.0
 pyyaml
 croniter==6.0.0

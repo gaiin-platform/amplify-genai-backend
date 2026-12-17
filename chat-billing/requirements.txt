@@ -5,7 +5,7 @@ git+https://github.com/gaiin-platform/pycommon.git@v0.1.2
 #
 #    pip-compile requirements.in
 #
-anyio==4.14.2
+anyio==4.16.0
     # via
     #   -r requirements.in
     #   httpx
@@ -13,9 +13,9 @@ h11==0.16.0
     # via httpcore
 httpcore==1.0.9
     # via httpx
-httpx==0.28.1
+httpx==0.29.0
     # via -r requirements.in
-pyyaml==6.0.3
+pyyaml==6.0.4
     # via -r requirements.in
 regex==2025.9.18
     # via -r requirements.in
