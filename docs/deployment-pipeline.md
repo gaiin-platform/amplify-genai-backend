@@ -132,6 +132,8 @@ Services under `manual_services` in `deploy-config.json` are deployed by hand. T
 
 The domain manager still runs in CI. Before the deploy it reads the custom domain from API Gateway, and after it re-sends the base path mapping, because the plugin adds three outputs (`DomainName`, `DistributionDomainName`, `HostedZoneId`) to the template. Without it a change set would remove them, and output changes do not appear in the list of resource changes. The role therefore needs API Gateway `GET` on the domain and its base path mappings and `PATCH` on its base path mappings. That is `docs/iam/dev-pipeline-domain-manager-policy.json`, which `apply-dev-pipeline-role.sh` creates with the domain name read from `/amplify/dev/CUSTOM_API_DOMAIN`. A `POST` is deliberately not allowed: if the mapping is missing, the run fails instead of creating one.
 
+The API domain's TLS policy (`securityPolicy: SecurityPolicy_TLS12_PFS_2025_EDGE`, `endpointAccessMode: BASIC`) is applied by the domain manager only when `autoDomain` is true, so the pipeline never changes it: the role cannot `PATCH` the domain itself. Apply it with a manual deploy of `amplify-lambda` (no `domainWrites` parameter) or `sls create_domain --stage <stage>`; the update takes about 15 minutes. The plugin must be `serverless-domain-manager` 10.5.0 or later, which needs Node 20 or later.
+
 The `amplify-lambda` job also runs `markitdown.sh`, which builds a layer in Docker. It had not been run in CI before `amplify-lambda` joined the pipeline, so the first run of this service is its test. Run it with `AUTO_EXECUTE_CHANGESETS` unset.
 
 ## Steps before `sls deploy`

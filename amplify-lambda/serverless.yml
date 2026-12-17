@@ -67,6 +67,14 @@ custom:
     createRoute53Record: ${strToBool(${param:domainWrites, 'true'})}
     autoDomain: ${strToBool(${param:domainWrites, 'true'})}
     autoDomainWaitFor: 60
+    # TLS: edge-optimized domain (the plugin default endpointType). This enhanced policy accepts
+    # TLS 1.3 and TLS 1.2 with forward-secrecy ciphers only. Enhanced (SecurityPolicy_*) policies
+    # require endpointAccessMode; keep BASIC and move to STRICT only after reviewing access logs
+    # (STRICT -> BASIC causes ~15 min of downtime). The plugin applies both settings to an existing
+    # domain only when autoDomain is true, i.e. on a manual deploy or `sls create_domain`. The
+    # pipeline (domainWrites=false) never patches the domain. Needs serverless-domain-manager >= 10.5.0.
+    securityPolicy: SecurityPolicy_TLS12_PFS_2025_EDGE
+    endpointAccessMode: BASIC
     
 provider:
   name: aws
