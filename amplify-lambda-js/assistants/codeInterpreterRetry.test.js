@@ -21,7 +21,18 @@ test('only Python script errors are retryable', () => {
 
 test('parseToolCode returns the code for valid arguments', () => {
     const r = parseToolCode({ function: { arguments: JSON.stringify({ code: 'print(1)' }) } });
-    assert.deepEqual(r, { code: 'print(1)', error: null });
+    assert.deepEqual(r, { code: 'print(1)', args: { code: 'print(1)' }, error: null });
+});
+
+test('parseToolCode returns the parsed args (including description), and {} when the call is unusable', () => {
+    const ok = parseToolCode({ function: { arguments: JSON.stringify({ code: 'x = 1', description: 'Set x' }) } });
+    assert.deepEqual(ok.args, { code: 'x = 1', description: 'Set x' });
+    assert.deepEqual(parseToolCode({ function: {} }).args, {});
+    assert.deepEqual(parseToolCode({ function: { arguments: '{"code": "from pptx' } }).args, {});
+    assert.deepEqual(parseToolCode({ function: { arguments: 'null' } }).args, {});
+    assert.ok(parseToolCode({ function: { arguments: 'null' } }).error);
+    // Empty code is still an error, but the args are returned so callers can see what was sent.
+    assert.deepEqual(parseToolCode({ function: { arguments: '{"code": "  ", "description": "d"}' } }).args, { code: '  ', description: 'd' });
 });
 
 test('parseToolCode flags truncated JSON, missing and empty code instead of returning empty code', () => {

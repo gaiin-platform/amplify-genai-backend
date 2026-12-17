@@ -341,7 +341,7 @@ export const codeInterpreterAssistant = async (assistantBase) => {
                 if (!toolCall.id) {
                     toolCall.id = uuidv4();
                 }
-                const { code, error: toolCallError } = parseToolCode(toolCall);
+                const { code, args, error: toolCallError } = parseToolCode(toolCall);
                 if (toolCallError) {
                     logger.warn("Unusable execute_code call: %s", toolCallError);
                     if (codeRetries >= MAX_CODE_RETRIES) {

@@ -105,3 +105,25 @@ test('a script cut off every time never reaches the sandbox', opts, async () => 
     assert.equal(s.execBodies.length, 0);
     assert.equal(isFallback(s.finals[0]), true);
 });
+
+const withDescription = (code, description) => toolCall(JSON.stringify({ code, description }));
+const lastRun = (s) => s.events.map(e => e.state?.codeInterpreter?.runs?.[0]).filter(Boolean).pop();
+
+test('a successful run records what ran (code and description) for the UI step row', opts, async () => {
+    const s = await run({ llm: [withDescription('print(1)', 'Build the deck.'), { content: 'Done.' }], exec: [okExec] });
+    const r = lastRun(s);
+    assert.ok(r, 'a run record was streamed');
+    assert.equal(r.ok, true);
+    assert.equal(r.code, 'print(1)');
+    assert.equal(r.description, 'Build the deck');
+    assert.equal(isFallback(s.finals[0]), false);
+});
+
+test('a code failure that exhausts the retries records the failed attempt', opts, async () => {
+    const s = await run({ llm: [withDescription('x()', 'Try it')], exec: [pyErr('NameError: x')] });
+    const r = lastRun(s);
+    assert.ok(r, 'a failed run record was streamed');
+    assert.equal(r.ok, false);
+    assert.equal(r.code, 'x()');
+    assert.match(r.error, /NameError/);
+});
