@@ -20,6 +20,8 @@ core/
 Include/
 lib/
 Scripts/ 
+# On case-insensitive file systems (macOS) the rule above also matches .github/scripts.
+!/.github/scripts/
 /amplify-lambda/markitdown/python/
 
 internal/

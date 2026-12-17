@@ -2,6 +2,7 @@ import json
 import requests
 from typing import Dict, List, Optional, Union
 from integrations.oauth import get_ms_graph_session
+from integrations.o365.graph_path import encode_path_id
 
 ###
 # Notes:
@@ -131,7 +132,7 @@ def get_user_details(current_user: str, user_id: str, access_token: str = None) 
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/users/{user_id}"
+        url = f"{GRAPH_ENDPOINT}/users/{encode_path_id(user_id, safe='@')}"
 
         params = {
             "$select": (
@@ -227,7 +228,7 @@ def get_group_details(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/groups/{group_id}"
+        url = f"{GRAPH_ENDPOINT}/groups/{encode_path_id(group_id)}"
 
         params = {
             "$select": (
@@ -332,7 +333,7 @@ def delete_group(current_user: str, group_id: str, access_token: str = None) -> 
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/groups/{group_id}"
+        url = f"{GRAPH_ENDPOINT}/groups/{encode_path_id(group_id)}"
         response = session.delete(url)
 
         if response.status_code == 204:

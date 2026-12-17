@@ -36,6 +36,22 @@ test('Gemini-style "too many tokens" overflow without throttling language is sti
     assert.equal(detectContextOverflow(new Error('Request contains too many tokens for this model')).isOverflow, true);
 });
 
+test('Gemini 402 depleted-credits (RESOURCE_EXHAUSTED) is a billing error, not a context overflow', () => {
+    // Verbatim from prod: the bare /RESOURCE_EXHAUSTED/ pattern used to send this into overflow recovery.
+    const parsed = '[{"error":{"code":402,"message":"Your prepayment credits are depleted. Please go to AI Studio at https://ai.studio/projects to manage your project and billing.","status":"RESOURCE_EXHAUSTED"}}]';
+    const error = Object.assign(new Error('Request failed with status code 402'), { status: 402, _parsedErrorMessage: parsed });
+    assert.deepEqual(detectContextOverflow(error), { isOverflow: false });
+    assert.equal(isThrottlingError(error), true);
+});
+
+test('Gemini 429 RESOURCE_EXHAUSTED quota error is not an overflow', () => {
+    const error = Object.assign(new Error('Request failed with status code 429'), {
+        status: 429,
+        _parsedErrorMessage: '[{"error":{"code":429,"message":"You exceeded your current quota","status":"RESOURCE_EXHAUSTED"}}]'
+    });
+    assert.deepEqual(detectContextOverflow(error), { isOverflow: false });
+});
+
 test('isThrottlingError ignores ordinary errors', () => {
     assert.equal(isThrottlingError(new Error('boom')), false);
     assert.equal(isThrottlingError(null), false);

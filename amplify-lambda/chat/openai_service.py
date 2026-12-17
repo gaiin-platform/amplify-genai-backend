@@ -20,12 +20,13 @@ from pycommon.const import APIAccessType
 from pycommon.decorators import required_env_vars
 from pycommon.exceptions import HTTPException
 from pycommon.llm.chat import chat_streaming
-from pycommon.dal.providers.aws.resource_perms import DynamoDBOperation, SecretsManagerOperation
+from pycommon.dal.providers.aws.resource_perms import DynamoDBOperation, S3Operation, SecretsManagerOperation
 from pycommon.logger import getLogger
 
 # Importing service also runs setup_validated(...) and registers the chat API access type.
 from . import openai_compat as oc
 from .service import prepare_chat_payload, ChatRequestError
+from .image_ingest import store_images
 
 logger = getLogger("openai_chat_completions")
 
@@ -58,8 +59,44 @@ def _collect_chat(chat_url, access_token, payload):
     return "".join(parts), meta_events
 
 
+def _fetch_models(access_token):
+    """Amplify's available-models list for this key, or None when it cannot be loaded."""
+    response = requests.get(
+        os.environ["API_BASE_URL"] + "/available_models",
+        headers={"Authorization": f"Bearer {access_token}", "Content-Type": "application/json"},
+        timeout=MODELS_REQUEST_TIMEOUT_SECONDS,
+    )
+    try:
+        body = response.json()
+        models = body["data"]["models"] if response.ok and body.get("success") else None
+    except (ValueError, KeyError, TypeError, AttributeError):
+        models = None
+    if models is None:
+        logger.error("Could not load available models (status %s)", response.status_code)
+    return models
+
+
+def _require_vision_model(model_id, access_token):
+    """400 when the selected model is known not to accept images (otherwise Amplify just appends a note)."""
+    try:
+        models = _fetch_models(access_token) or []
+    except Exception as e:  # the pipeline reports unusable models itself; do not block on this lookup
+        logger.warning("Skipping vision check, model list unavailable: %s", e)
+        return
+    for model in models:
+        if isinstance(model, dict) and model.get("id") == model_id:
+            if not model.get("supportsImages"):
+                _raise(oc.OpenAIRequestError(
+                    f"Model '{model_id}' does not support image input. Choose a vision-capable model.",
+                    param="model", code="model_does_not_support_images"))
+            return
+
+
 @required_env_vars({
-    "FILES_DYNAMO_TABLE": [DynamoDBOperation.BATCH_GET_ITEM],
+    "FILES_DYNAMO_TABLE": [DynamoDBOperation.BATCH_GET_ITEM, DynamoDBOperation.PUT_ITEM,
+                           DynamoDBOperation.UPDATE_ITEM],
+    "OBJECT_ACCESS_DYNAMODB_TABLE": [DynamoDBOperation.PUT_ITEM],
+    "S3_IMAGE_INPUT_BUCKET_NAME": [S3Operation.PUT_OBJECT],
     "APP_ARN_NAME": [SecretsManagerOperation.GET_SECRET_VALUE],
 })
 @validated("chat")
@@ -88,6 +125,18 @@ def _chat_completions(event, context, current_user, name, data):
     except ChatRequestError as e:
         _raise(oc.OpenAIRequestError(str(e), param="assistantId", code="invalid_value"))
 
+    if parsed["images"]:
+        _require_vision_model(payload["model"], access_token)
+        try:
+            payload["dataSources"].extend(store_images(parsed["images"], current_user))
+        except oc.OpenAIRequestError as e:
+            logger.warning("Rejected chat completion images: %s", e.message)
+            _raise(e)
+        except Exception as e:
+            logger.error("Could not store request images: %s", e)
+            _raise(oc.OpenAIRequestError("The server could not process the attached images.",
+                                         code="image_processing_failed", status_code=500, error_type="api_error"))
+
     try:
         text, meta_events = _collect_chat(chat_url, access_token, payload)
     except Exception as e:
@@ -110,18 +159,8 @@ def _chat_completions(event, context, current_user, name, data):
 @validated("list")
 def _list_models(event, context, current_user, name, data):
     _require_chat_access(data)
-    response = requests.get(
-        os.environ["API_BASE_URL"] + "/available_models",
-        headers={"Authorization": f"Bearer {data['access_token']}", "Content-Type": "application/json"},
-        timeout=MODELS_REQUEST_TIMEOUT_SECONDS,
-    )
-    try:
-        body = response.json()
-        models = body["data"]["models"] if response.ok and body.get("success") else None
-    except (ValueError, KeyError, TypeError, AttributeError):
-        models = None
+    models = _fetch_models(data["access_token"])
     if models is None:
-        logger.error("Could not load available models (status %s)", response.status_code)
         _raise(oc.OpenAIRequestError("Unable to retrieve models.", code="upstream_error",
                                      status_code=502, error_type="api_error"))
     return oc.build_model_list(models)

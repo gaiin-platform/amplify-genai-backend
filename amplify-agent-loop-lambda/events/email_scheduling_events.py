@@ -4,6 +4,7 @@ import base64
 import re
 from typing import Dict, Any
 from events.event_handler import MessageHandler, SPECIALIZED_EMAILS
+from events.calendar_event_shape import build_existing_event
 from events.ses_message_functions import (
     extract_email_body_and_attachments,
     lookup_username_from_email,
@@ -54,7 +55,7 @@ def _unwrap_dynamo_typed(obj):
     Some `signatures` records were historically written with a raw
     TypeSerializer applied on top of already-plain data, producing multiply
     nested descriptors like:
-        {"M": {"M": {"content": {"S": "XOXO, Karely"}, ...}}}
+        {"M": {"M": {"content": {"S": "Thanks, Jane"}, ...}}}
     A boto3 resource read does NOT auto-unwrap those inner descriptors, so
     `sig.get('content')` / `sig.get('signature_id')` return None and the draft
     generator logs "No signature to append" (Bug 4).
@@ -108,7 +109,7 @@ class SESSchedulingMessageHandler(MessageHandler):
 
             # Check if destination email is schedule email
             destination_emails = extract_destination_emails(message)
-            if self.SCHEDULER_EMAIL in destination_emails:
+            if self.SCHEDULER_EMAIL and self.SCHEDULER_EMAIL in destination_emails:
                 logger.info("Scheduling email detected: %s", self.SCHEDULER_EMAIL)
                 return True
 
@@ -302,9 +303,9 @@ class SESSchedulingMessageHandler(MessageHandler):
             stage = os.environ.get('STAGE', 'dev')
             amp_base_url = os.environ.get('API_BASE_URL')
 
-            # TARGET  #dev-scheduling.dev-amplify.vanderbilt.ai
+            # TARGET  #dev-scheduling.dev-amplify.example.com
             # Derive scheduling URL: replace -api. then strip trailing digits from subdomain
-            # e.g. prod2-api.vanderbilt.ai → prod2-scheduling.vanderbilt.ai → prod-scheduling.vanderbilt.ai
+            # e.g. prod2-api.example.com → prod2-scheduling.example.com → prod-scheduling.example.com
             api_base_url = amp_base_url.replace("-api.", "-scheduling.") if amp_base_url else None
             if api_base_url:
                 api_base_url = re.sub(r'(?<=[a-z])\d+(?=-scheduling\.)', '', api_base_url)
@@ -1404,13 +1405,7 @@ Is this a meeting/scheduling request?"""
                         if _ev_list:
                             # Use the first (closest) matching event
                             _ev = _ev_list[0]
-                            existing_event = {
-                                'event_id': _ev.get('id') or _ev.get('event_id'),
-                                'subject':  _ev.get('subject') or _ev.get('title', ''),
-                                'start':    (_ev.get('start') or {}).get('dateTime') or _ev.get('start_time', ''),
-                                'end':      (_ev.get('end')   or {}).get('dateTime') or _ev.get('end_time',   ''),
-                                'location': (_ev.get('location') or {}).get('displayName') or _ev.get('location', ''),
-                            }
+                            existing_event = build_existing_event(_ev)
                             logger.info("   ✅ Found existing event: id=%s, subject=%s, start=%s",
                                         existing_event['event_id'], existing_event['subject'], existing_event['start'])
                         else:
@@ -1418,7 +1413,9 @@ Is this a meeting/scheduling request?"""
                     else:
                         logger.warning("   ⚠️ get_events_between_dates HTTP %d", _ev_response.status_code)
                 except Exception as _ev_err:
-                    logger.warning("   ⚠️ Existing event lookup failed (non-critical): %s", _ev_err)
+                    logger.warning("   ⚠️ Existing event lookup failed for intent=%s, current_event_time=%s; "
+                                   "continuing without an existing event: %s: %s",
+                                   intent, _current_event_time, type(_ev_err).__name__, _ev_err, exc_info=True)
             else:
                 logger.info("   ⏭️ Step 2.55: Skipping existing event lookup (intent=%s, current_event_time=%s)",
                             intent, _current_event_time or 'none')

@@ -37,7 +37,7 @@ add_api_access_types([APIAccessType.ASSISTANTS.value])
 
 from pycommon.encoders import CustomPydanticJSONEncoder
 
-from service.core import check_user_can_update_assistant, get_most_recent_assistant_version, is_group_sys_user, save_assistant, update_assistant_latest_alias
+from service.core import assistant_file_keys, check_user_can_update_assistant, get_most_recent_assistant_version, grant_file_read_access, is_group_sys_user, save_assistant, update_assistant_latest_alias
 
 
 # ── Layered assistant lookup helper ───────────────────────────────────────────
@@ -491,7 +491,7 @@ def lookup_assistant_path(event, context, current_user, name, data):
 @required_env_vars({
     "ASSISTANTS_DYNAMODB_TABLE": [DynamoDBOperation.QUERY, DynamoDBOperation.PUT_ITEM],
     "ASSISTANT_LOOKUP_DYNAMODB_TABLE": [DynamoDBOperation.GET_ITEM, DynamoDBOperation.PUT_ITEM, DynamoDBOperation.QUERY, DynamoDBOperation.UPDATE_ITEM],
-    "OBJECT_ACCESS_DYNAMODB_TABLE": [DynamoDBOperation.PUT_ITEM],
+    "OBJECT_ACCESS_DYNAMODB_TABLE": [DynamoDBOperation.PUT_ITEM, DynamoDBOperation.GET_ITEM],
     "ASSISTANTS_ALIASES_DYNAMODB_TABLE": [DynamoDBOperation.PUT_ITEM, DynamoDBOperation.QUERY, DynamoDBOperation.UPDATE_ITEM],
     "LAYERED_ASSISTANTS_DYNAMODB_TABLE": [DynamoDBOperation.QUERY],
 })
@@ -515,7 +515,9 @@ def add_assistant_path(event, context, current_user, name, data):
     # They arrive in the assistantId field — detect by prefix and skip
     # the normal version-bump / alias logic.
     if assistant_id.startswith("astr/") or assistant_id.startswith("astgr/"):
-        return _add_layered_ast_path(assistant_id, ast_path, is_public, access_to, current_user, access_token)
+        # Use the validated user list (emails and group system IDs), not the raw request value.
+        validated_access_to = {**access_to, "users": users}
+        return _add_layered_ast_path(assistant_id, ast_path, is_public, validated_access_to, current_user, access_token)
 
     logger.info("Adding path '%s' to assistant '%s'", ast_path, assistant_id)
 
@@ -709,6 +711,15 @@ def add_assistant_path(event, context, current_user, name, data):
 
         # Update the latest alias to point to the new version
         update_assistant_latest_alias(assistant_id, new_item["id"], new_version)
+
+        # "Specific people" get read on the files, the same as people shared with through the
+        # Share button, so they can copy the assistant. Public paths grant nobody here, and
+        # group assistants rely on group membership for file access.
+        if not is_public and users and not is_group_user:
+            try:
+                grant_file_read_access(current_user, users, assistant_file_keys(existing_assistant))
+            except Exception as e:
+                logger.error("Error granting file access for path '%s': %s", ast_path, e)
 
         # Now that we've successfully saved the new path, remove ALL previous paths for this assistant except the new one
         try:

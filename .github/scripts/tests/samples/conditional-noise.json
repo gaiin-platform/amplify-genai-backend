@@ -1,0 +1,550 @@
+{
+  "Changes": [
+    {
+      "Type": "Resource",
+      "ResourceChange": {
+        "Action": "Modify",
+        "LogicalResourceId": "AuthenticateUnderscoreadminLambdaFunction",
+        "ResourceType": "AWS::Lambda::Function",
+        "Scope": [
+          "Properties"
+        ],
+        "Details": [
+          {
+            "Target": {
+              "Attribute": "Properties",
+              "Name": "Code",
+              "RequiresRecreation": "Never"
+            },
+            "Evaluation": "Static",
+            "ChangeSource": "DirectModification"
+          }
+        ],
+        "PhysicalResourceId": "amplify-demo-admin-dev-AuthenticateUnderscoreadminLambdaFunc",
+        "Replacement": "False"
+      }
+    },
+    {
+      "Type": "Resource",
+      "ResourceChange": {
+        "Action": "Modify",
+        "LogicalResourceId": "DeleteUnderscorepptxUnderscoretemplateLambdaFunction",
+        "ResourceType": "AWS::Lambda::Function",
+        "Scope": [
+          "Properties"
+        ],
+        "Details": [
+          {
+            "Target": {
+              "Attribute": "Properties",
+              "Name": "Code",
+              "RequiresRecreation": "Never"
+            },
+            "Evaluation": "Static",
+            "ChangeSource": "DirectModification"
+          }
+        ],
+        "PhysicalResourceId": "amplify-demo-admin-dev-DeleteUnderscorepptxUnderscoretemplat",
+        "Replacement": "False"
+      }
+    },
+    {
+      "Type": "Resource",
+      "ResourceChange": {
+        "Action": "Modify",
+        "LogicalResourceId": "GetUnderscoreadminUnderscoreconfigLambdaFunction",
+        "ResourceType": "AWS::Lambda::Function",
+        "Scope": [
+          "Properties"
+        ],
+        "Details": [
+          {
+            "Target": {
+              "Attribute": "Properties",
+              "Name": "Code",
+              "RequiresRecreation": "Never"
+            },
+            "Evaluation": "Static",
+            "ChangeSource": "DirectModification"
+          }
+        ],
+        "PhysicalResourceId": "amplify-demo-admin-dev-GetUnderscoreadminUnderscoreconfigLam",
+        "Replacement": "False"
+      }
+    },
+    {
+      "Type": "Resource",
+      "ResourceChange": {
+        "Action": "Modify",
+        "LogicalResourceId": "GetUnderscorecriticalUnderscoreerrorsLambdaFunction",
+        "ResourceType": "AWS::Lambda::Function",
+        "Scope": [
+          "Properties"
+        ],
+        "Details": [
+          {
+            "Target": {
+              "Attribute": "Properties",
+              "Name": "Code",
+              "RequiresRecreation": "Never"
+            },
+            "Evaluation": "Static",
+            "ChangeSource": "DirectModification"
+          }
+        ],
+        "PhysicalResourceId": "amplify-demo-admin-dev-GetUnderscorecriticalUnderscoreerrors",
+        "Replacement": "False"
+      }
+    },
+    {
+      "Type": "Resource",
+      "ResourceChange": {
+        "Action": "Modify",
+        "LogicalResourceId": "AuthenticateUnderscoreadminLambdaPermissionApiGateway",
+        "ResourceType": "AWS::Lambda::Permission",
+        "Scope": [
+          "Properties"
+        ],
+        "Details": [
+          {
+            "Target": {
+              "Attribute": "Properties",
+              "Name": "FunctionName",
+              "RequiresRecreation": "Always"
+            },
+            "Evaluation": "Dynamic",
+            "ChangeSource": "ResourceAttribute"
+          }
+        ],
+        "PhysicalResourceId": "amplify-demo-admin-dev-AuthenticateUnderscoreadminLambdaPerm",
+        "Replacement": "Conditional"
+      }
+    },
+    {
+      "Type": "Resource",
+      "ResourceChange": {
+        "Action": "Modify",
+        "LogicalResourceId": "DeleteUnderscorepptxUnderscoretemplateLambdaPermissionApiGateway",
+        "ResourceType": "AWS::Lambda::Permission",
+        "Scope": [
+          "Properties"
+        ],
+        "Details": [
+          {
+            "Target": {
+              "Attribute": "Properties",
+              "Name": "FunctionName",
+              "RequiresRecreation": "Always"
+            },
+            "Evaluation": "Dynamic",
+            "ChangeSource": "ResourceAttribute"
+          }
+        ],
+        "PhysicalResourceId": "amplify-demo-admin-dev-DeleteUnderscorepptxUnderscoretemplat",
+        "Replacement": "Conditional"
+      }
+    },
+    {
+      "Type": "Resource",
+      "ResourceChange": {
+        "Action": "Modify",
+        "LogicalResourceId": "GetUnderscoreadminUnderscoreconfigLambdaPermissionApiGateway",
+        "ResourceType": "AWS::Lambda::Permission",
+        "Scope": [
+          "Properties"
+        ],
+        "Details": [
+          {
+            "Target": {
+              "Attribute": "Properties",
+              "Name": "FunctionName",
+              "RequiresRecreation": "Always"
+            },
+            "Evaluation": "Dynamic",
+            "ChangeSource": "ResourceAttribute"
+          }
+        ],
+        "PhysicalResourceId": "amplify-demo-admin-dev-GetUnderscoreadminUnderscoreconfigLam",
+        "Replacement": "Conditional"
+      }
+    },
+    {
+      "Type": "Resource",
+      "ResourceChange": {
+        "Action": "Modify",
+        "LogicalResourceId": "GetUnderscorecriticalUnderscoreerrorsLambdaPermissionApiGateway",
+        "ResourceType": "AWS::Lambda::Permission",
+        "Scope": [
+          "Properties"
+        ],
+        "Details": [
+          {
+            "Target": {
+              "Attribute": "Properties",
+              "Name": "FunctionName",
+              "RequiresRecreation": "Always"
+            },
+            "Evaluation": "Dynamic",
+            "ChangeSource": "ResourceAttribute"
+          }
+        ],
+        "PhysicalResourceId": "amplify-demo-admin-dev-GetUnderscorecriticalUnderscoreerrors",
+        "Replacement": "Conditional"
+      }
+    },
+    {
+      "Type": "Resource",
+      "ResourceChange": {
+        "Action": "Modify",
+        "LogicalResourceId": "GetUnderscorefeatureUnderscoreflagsLambdaPermissionApiGateway",
+        "ResourceType": "AWS::Lambda::Permission",
+        "Scope": [
+          "Properties"
+        ],
+        "Details": [
+          {
+            "Target": {
+              "Attribute": "Properties",
+              "Name": "FunctionName",
+              "RequiresRecreation": "Always"
+            },
+            "Evaluation": "Dynamic",
+            "ChangeSource": "ResourceAttribute"
+          }
+        ],
+        "PhysicalResourceId": "amplify-demo-admin-dev-GetUnderscorefeatureUnderscoreflagsLa",
+        "Replacement": "Conditional"
+      }
+    },
+    {
+      "Type": "Resource",
+      "ResourceChange": {
+        "Action": "Modify",
+        "LogicalResourceId": "GetUnderscorepptxUnderscoretemplatesLambdaPermissionApiGateway",
+        "ResourceType": "AWS::Lambda::Permission",
+        "Scope": [
+          "Properties"
+        ],
+        "Details": [
+          {
+            "Target": {
+              "Attribute": "Properties",
+              "Name": "FunctionName",
+              "RequiresRecreation": "Always"
+            },
+            "Evaluation": "Dynamic",
+            "ChangeSource": "ResourceAttribute"
+          }
+        ],
+        "PhysicalResourceId": "amplify-demo-admin-dev-GetUnderscorepptxUnderscoretemplatesL",
+        "Replacement": "Conditional"
+      }
+    },
+    {
+      "Type": "Resource",
+      "ResourceChange": {
+        "Action": "Modify",
+        "LogicalResourceId": "GetUnderscoreuserUnderscoreaffiliatedUnderscoregroupsLambdaPermissionApiGateway",
+        "ResourceType": "AWS::Lambda::Permission",
+        "Scope": [
+          "Properties"
+        ],
+        "Details": [
+          {
+            "Target": {
+              "Attribute": "Properties",
+              "Name": "FunctionName",
+              "RequiresRecreation": "Always"
+            },
+            "Evaluation": "Dynamic",
+            "ChangeSource": "ResourceAttribute"
+          }
+        ],
+        "PhysicalResourceId": "amplify-demo-admin-dev-GetUnderscoreuserUnderscoreaffiliated",
+        "Replacement": "Conditional"
+      }
+    },
+    {
+      "Type": "Resource",
+      "ResourceChange": {
+        "Action": "Modify",
+        "LogicalResourceId": "GetUnderscoreuserUnderscoreamplifyUnderscoregroupsLambdaPermissionApiGateway",
+        "ResourceType": "AWS::Lambda::Permission",
+        "Scope": [
+          "Properties"
+        ],
+        "Details": [
+          {
+            "Target": {
+              "Attribute": "Properties",
+              "Name": "FunctionName",
+              "RequiresRecreation": "Always"
+            },
+            "Evaluation": "Dynamic",
+            "ChangeSource": "ResourceAttribute"
+          }
+        ],
+        "PhysicalResourceId": "amplify-demo-admin-dev-GetUnderscoreuserUnderscoreamplifyUnd",
+        "Replacement": "Conditional"
+      }
+    },
+    {
+      "Type": "Resource",
+      "ResourceChange": {
+        "Action": "Modify",
+        "LogicalResourceId": "GetUnderscoreuserUnderscoreappUnderscoreconfigsLambdaPermissionApiGateway",
+        "ResourceType": "AWS::Lambda::Permission",
+        "Scope": [
+          "Properties"
+        ],
+        "Details": [
+          {
+            "Target": {
+              "Attribute": "Properties",
+              "Name": "FunctionName",
+              "RequiresRecreation": "Always"
+            },
+            "Evaluation": "Dynamic",
+            "ChangeSource": "ResourceAttribute"
+          }
+        ],
+        "PhysicalResourceId": "amplify-demo-admin-dev-GetUnderscoreuserUnderscoreappUndersc",
+        "Replacement": "Conditional"
+      }
+    },
+    {
+      "Type": "Resource",
+      "ResourceChange": {
+        "Action": "Modify",
+        "LogicalResourceId": "IsUnderscorememberUnderscoreofUnderscoreampUnderscoregroupLambdaPermissionApiGateway",
+        "ResourceType": "AWS::Lambda::Permission",
+        "Scope": [
+          "Properties"
+        ],
+        "Details": [
+          {
+            "Target": {
+              "Attribute": "Properties",
+              "Name": "FunctionName",
+              "RequiresRecreation": "Always"
+            },
+            "Evaluation": "Dynamic",
+            "ChangeSource": "ResourceAttribute"
+          }
+        ],
+        "PhysicalResourceId": "amplify-demo-admin-dev-IsUnderscorememberUnderscoreofUndersc",
+        "Replacement": "Conditional"
+      }
+    },
+    {
+      "Type": "Resource",
+      "ResourceChange": {
+        "Action": "Modify",
+        "LogicalResourceId": "ResolveUnderscorecriticalUnderscoreerrorLambdaPermissionApiGateway",
+        "ResourceType": "AWS::Lambda::Permission",
+        "Scope": [
+          "Properties"
+        ],
+        "Details": [
+          {
+            "Target": {
+              "Attribute": "Properties",
+              "Name": "FunctionName",
+              "RequiresRecreation": "Always"
+            },
+            "Evaluation": "Dynamic",
+            "ChangeSource": "ResourceAttribute"
+          }
+        ],
+        "PhysicalResourceId": "amplify-demo-admin-dev-ResolveUnderscorecriticalUnderscoreer",
+        "Replacement": "Conditional"
+      }
+    },
+    {
+      "Type": "Resource",
+      "ResourceChange": {
+        "Action": "Modify",
+        "LogicalResourceId": "TestUnderscoreendpointLambdaPermissionApiGateway",
+        "ResourceType": "AWS::Lambda::Permission",
+        "Scope": [
+          "Properties"
+        ],
+        "Details": [
+          {
+            "Target": {
+              "Attribute": "Properties",
+              "Name": "FunctionName",
+              "RequiresRecreation": "Always"
+            },
+            "Evaluation": "Dynamic",
+            "ChangeSource": "ResourceAttribute"
+          }
+        ],
+        "PhysicalResourceId": "amplify-demo-admin-dev-TestUnderscoreendpointLambdaPermissio",
+        "Replacement": "Conditional"
+      }
+    },
+    {
+      "Type": "Resource",
+      "ResourceChange": {
+        "Action": "Modify",
+        "LogicalResourceId": "UpdateUnderscoreadminUnderscoreconfigLambdaPermissionApiGateway",
+        "ResourceType": "AWS::Lambda::Permission",
+        "Scope": [
+          "Properties"
+        ],
+        "Details": [
+          {
+            "Target": {
+              "Attribute": "Properties",
+              "Name": "FunctionName",
+              "RequiresRecreation": "Always"
+            },
+            "Evaluation": "Dynamic",
+            "ChangeSource": "ResourceAttribute"
+          }
+        ],
+        "PhysicalResourceId": "amplify-demo-admin-dev-UpdateUnderscoreadminUnderscoreconfig",
+        "Replacement": "Conditional"
+      }
+    },
+    {
+      "Type": "Resource",
+      "ResourceChange": {
+        "Action": "Modify",
+        "LogicalResourceId": "UploadUnderscorepptxUnderscoretemplateLambdaPermissionApiGateway",
+        "ResourceType": "AWS::Lambda::Permission",
+        "Scope": [
+          "Properties"
+        ],
+        "Details": [
+          {
+            "Target": {
+              "Attribute": "Properties",
+              "Name": "FunctionName",
+              "RequiresRecreation": "Always"
+            },
+            "Evaluation": "Dynamic",
+            "ChangeSource": "ResourceAttribute"
+          }
+        ],
+        "PhysicalResourceId": "amplify-demo-admin-dev-UploadUnderscorepptxUnderscoretemplat",
+        "Replacement": "Conditional"
+      }
+    },
+    {
+      "Type": "Resource",
+      "ResourceChange": {
+        "Action": "Modify",
+        "LogicalResourceId": "SyncUnderscoreassistantUnderscoreadminsLambdaPermissionEventsRuleSchedule1",
+        "ResourceType": "AWS::Lambda::Permission",
+        "Scope": [
+          "Properties"
+        ],
+        "Details": [
+          {
+            "Target": {
+              "Attribute": "Properties",
+              "Name": "FunctionName",
+              "RequiresRecreation": "Always"
+            },
+            "Evaluation": "Dynamic",
+            "ChangeSource": "ResourceAttribute"
+          }
+        ],
+        "PhysicalResourceId": "amplify-demo-admin-dev-SyncUnderscoreassistantUnderscoreadmi",
+        "Replacement": "Conditional"
+      }
+    },
+    {
+      "Type": "Resource",
+      "ResourceChange": {
+        "Action": "Modify",
+        "LogicalResourceId": "ParamStoreAutoPopulate",
+        "ResourceType": "Custom::ParamStorePopulate",
+        "Scope": [
+          "Properties"
+        ],
+        "Details": [
+          {
+            "Target": {
+              "Attribute": "Properties",
+              "Name": "ServiceToken",
+              "RequiresRecreation": "Always"
+            },
+            "Evaluation": "Dynamic",
+            "ChangeSource": "ResourceAttribute"
+          }
+        ],
+        "PhysicalResourceId": "amplify-demo-admin-dev-ParamStoreAutoPopulate",
+        "Replacement": "Conditional"
+      }
+    },
+    {
+      "Type": "Resource",
+      "ResourceChange": {
+        "Action": "Modify",
+        "LogicalResourceId": "AgentCoreWebSearchProvision",
+        "ResourceType": "Custom::AgentCoreWebSearch",
+        "Scope": [
+          "Properties"
+        ],
+        "Details": [
+          {
+            "Target": {
+              "Attribute": "Properties",
+              "Name": "ServiceToken",
+              "RequiresRecreation": "Always"
+            },
+            "Evaluation": "Dynamic",
+            "ChangeSource": "ResourceAttribute"
+          }
+        ],
+        "PhysicalResourceId": "amplify-demo-admin-dev-AgentCoreWebSearchProvision",
+        "Replacement": "Conditional"
+      }
+    },
+    {
+      "Type": "Resource",
+      "ResourceChange": {
+        "Action": "Add",
+        "LogicalResourceId": "ApiGatewayDeployment1796138422414",
+        "ResourceType": "AWS::ApiGateway::Deployment",
+        "Scope": [],
+        "Details": []
+      }
+    },
+    {
+      "Type": "Resource",
+      "ResourceChange": {
+        "Action": "Remove",
+        "LogicalResourceId": "ApiGatewayDeployment1795449187372",
+        "ResourceType": "AWS::ApiGateway::Deployment",
+        "Scope": [],
+        "Details": [],
+        "PhysicalResourceId": "amplify-demo-admin-dev-ApiGatewayDeployment1795449187372"
+      }
+    }
+  ],
+  "ChangeSetName": "gha-1006-1-fffffff",
+  "ChangeSetId": "arn:aws:cloudformation:us-east-1:123456789012:changeSet/gha-1006-1-fffffff/9f8e7d6c-aaaa-bbbb-cccc-ddddeeeeffff",
+  "StackId": "arn:aws:cloudformation:us-east-1:123456789012:stack/amplify-demo-admin-dev/0a1b2c3d-1111-2222-3333-444455556666",
+  "StackName": "amplify-demo-admin-dev",
+  "Parameters": [],
+  "CreationTime": "2026-12-01T16:00:00.000000+00:00",
+  "ExecutionStatus": "AVAILABLE",
+  "Status": "CREATE_COMPLETE",
+  "NotificationARNs": [],
+  "RollbackConfiguration": {},
+  "Capabilities": [
+    "CAPABILITY_IAM",
+    "CAPABILITY_NAMED_IAM"
+  ],
+  "Tags": [
+    {
+      "Key": "STAGE",
+      "Value": "dev"
+    }
+  ],
+  "IncludeNestedStacks": false
+}

@@ -1,5 +1,8 @@
+from copy import deepcopy
 import json
+import math
 import os
+import re
 from typing import Optional
 from uuid import uuid4
 import requests
@@ -117,6 +120,47 @@ def build_schema_from_params(params):
     return schema
 
 
+def coerce_manual_binding(name, value, schema):
+    if value is None or (isinstance(value, str) and not value.strip()):
+        raise ValueError(f"Manual parameter '{name}' requires a value.")
+
+    kind = schema.get("type")
+    text = value.strip() if isinstance(value, str) else None
+    if kind == "integer":
+        if text is not None and re.fullmatch(r"[+-]?[0-9]+", text):
+            try:
+                return int(text)
+            except ValueError:
+                pass
+        if type(value) is int:
+            return value
+    elif kind == "number":
+        if text is not None and re.fullmatch(
+            r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", text
+        ):
+            value = float(text)
+        if type(value) is int or (type(value) is float and math.isfinite(value)):
+            return value
+    elif kind == "boolean":
+        if text is not None and text.lower() in {"true", "false"}:
+            return text.lower() == "true"
+        if type(value) is bool:
+            return value
+    elif kind in {"array", "object", "null"}:
+        if text is not None:
+            try:
+                value = json.loads(text)
+                json.dumps(value, allow_nan=False)
+            except ValueError:
+                raise ValueError(f"Manual parameter '{name}' must be valid JSON ({kind}).") from None
+        expected = {"array": list, "object": dict, "null": type(None)}[kind]
+        if type(value) is expected:
+            return value
+    elif kind != "string" or isinstance(value, str):
+        return value
+    raise ValueError(f"Manual parameter '{name}' must be of type {kind}.")
+
+
 def op_to_tool(api):
     name = api["name"]
     id = api["id"]
@@ -137,7 +181,7 @@ def op_to_tool(api):
     #
     # Only parameters with bindings need to be updated. Otherwise, the schema and
     # invocation parameters will be used as is.
-    bindings = api.get("bindings", {})
+    bindings = api.get("bindings") or {}
 
     parameters = api.get("parameters", {})  # Preference for schema
 
@@ -149,22 +193,25 @@ def op_to_tool(api):
 
     # print("Bindings: ", bindings)
 
+    original_schema = parameters or schema or build_schema_from_params(params)
+    original_properties = original_schema.get("properties", {})
+    op_schema = deepcopy(original_schema)
+
     def api_func_invoke(action_context: ActionContext, **kwargs) -> dict:
         logger.info("Invoking API: %s", id)
         # Ensure all manual bindings are present in kwargs
         for param_name, binding in bindings.items():
             if binding.get("mode") == "manual":
                 logger.debug("Inserting manual binding for param: %s", param_name)
-                value = binding["value"]
-                if isinstance(value, str) and value.lower() in ["true", "false"]:
-                    value = value.lower() == "true"
-                kwargs[param_name] = value
+                if param_name not in original_properties:
+                    raise ValueError(f"Manual parameter '{param_name}' is unavailable for action '{name}'.")
+                kwargs[param_name] = coerce_manual_binding(
+                    param_name, binding.get("value"), original_properties[param_name]
+                )
 
         return call_api(action_context=action_context, name=id, payload=kwargs)
 
     api_func = api_func_invoke
-
-    op_schema = parameters or schema or build_schema_from_params(params)
 
     # Update schema parameter descriptions based on AI bindings
     for param_name, binding_info in bindings.items():
@@ -310,8 +357,13 @@ def send_post_request(path, payload, token):
         data = payload
 
         response = requests.post(url, json=data, headers=headers)
+        if response.status_code == 400:
+            result = response.json()
+            if isinstance(result, dict):
+                message = result.get("message") or result.get("error")
+                if message:
+                    return {"success": False, "message": message}
         response.raise_for_status()
-
         return response.json()
 
     except Exception as e:

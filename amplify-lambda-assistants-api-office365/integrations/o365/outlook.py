@@ -1,10 +1,18 @@
+import base64
 import json
+import re
 import requests
 from typing import Dict, List, Optional, Union
-from datetime import datetime
+from urllib.parse import quote
 from integrations.oauth import get_ms_graph_session
 from integrations.o365.html_utils import html_to_plain_text, markdown_to_html
 from integrations.o365.admin_config import get_default_timezone_windows
+from integrations.o365.graph_path import encode_path_id
+from integrations.o365 import odata_filters
+from integrations.o365.attachment_staging import (
+    stage_attachment_in_s3,
+    staged_attachment_note,
+)
 
 integration_name = "microsoft_outlook"
 GRAPH_ENDPOINT = "https://graph.microsoft.com/v1.0"
@@ -59,6 +67,17 @@ def handle_graph_error(response: requests.Response) -> None:
     )
 
 
+def _normalize_date_boundary(value: Optional[str], is_end: bool) -> Optional[str]:
+    return odata_filters.normalize_date_boundary(value, is_end, OutlookError)
+
+
+def _normalize_filter_query_dates(filter_query: str) -> str:
+    return odata_filters.normalize_filter_query_dates(filter_query, OutlookError)
+
+
+_escape_odata_string = odata_filters.escape_odata_string
+
+
 def list_messages(
     current_user: str,
     folder_id: str = "Inbox",
@@ -67,6 +86,9 @@ def list_messages(
     filter_query: Optional[str] = None,
     include_body: bool = False,
     user_timezone: str = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    focused_only: bool = False,
     access_token: str = None,
 ) -> List[Dict]:
     """
@@ -77,31 +99,71 @@ def list_messages(
         folder_id: Folder ID or well-known name (default: "Inbox")
         top: Maximum number of messages to retrieve
         skip: Number of messages to skip
-        filter_query: OData filter query
+        filter_query: OData filter query. If start_date/end_date/focused_only are
+            also provided, this is ANDed together with the clauses they generate
+            (existing filter_query is parenthesized first if it contains "and"/"or"
+            to preserve operator precedence).
         include_body: Whether to include message body and bodyPreview (default: False)
         user_timezone: User's preferred timezone in Windows format (default: "UTC")
+        start_date: Inclusive lower bound on receivedDateTime, ISO 8601 date or
+            datetime (e.g. "2024-01-01" or "2024-01-01T00:00:00Z")
+        end_date: Inclusive upper bound on receivedDateTime, ISO 8601 date or
+            datetime
+        focused_only: If True, restrict results to Outlook's "Focused" inbox
+            classification, excluding "Other" (promotions/clutter)
 
     Returns:
         List of message details
 
     Raises:
         FolderNotFoundError: If folder doesn't exist
-        OutlookError: For other failures
+        OutlookError: For other failures, including an invalid date format or a
+            filter that Microsoft Graph rejects as too complex
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/mailFolders/{folder_id}/messages"
+        url = f"{GRAPH_ENDPOINT}/me/mailFolders/{encode_path_id(folder_id)}/messages"
 
         # Build select fields based on include_body parameter
         # IMPORTANT: Include conversationId, toRecipients, ccRecipients for thread deduplication and recipient display
         base_select = "id,subject,from,toRecipients,ccRecipients,receivedDateTime,hasAttachments,importance,isDraft,isRead,categories,conversationId"
         select_fields = f"{base_select},bodyPreview,body" if include_body else f"{base_select},bodyPreview"
 
-        # Add filter if provided, but keep query VERY simple to avoid Graph API complexity limits
+        # Compile start_date/end_date/focused_only into OData clauses and AND them
+        # with any caller-supplied filter_query.
+        normalized_start = _normalize_date_boundary(start_date, is_end=False)
+        normalized_end = _normalize_date_boundary(end_date, is_end=True)
+
+        extra_filter_parts = []
+        if normalized_start:
+            extra_filter_parts.append(f"receivedDateTime ge {normalized_start}")
+        if normalized_end:
+            extra_filter_parts.append(f"receivedDateTime le {normalized_end}")
+        if focused_only:
+            extra_filter_parts.append("inferenceClassification eq 'focused'")
+
         if filter_query:
+            filter_query = _normalize_filter_query_dates(filter_query)
+
+        combined_from_multiple_sources = bool(filter_query) and bool(extra_filter_parts)
+        if combined_from_multiple_sources:
+            base_query = filter_query.strip()
+            if " and " in base_query.lower() or " or " in base_query.lower():
+                base_query = f"({base_query})"
+            combined_filter = " and ".join([base_query] + extra_filter_parts)
+        elif filter_query:
+            # No new params used — identical to prior behavior.
+            combined_filter = filter_query
+        elif extra_filter_parts:
+            combined_filter = " and ".join(extra_filter_parts)
+        else:
+            combined_filter = None
+
+        # Add filter if provided, but keep query VERY simple to avoid Graph API complexity limits
+        if combined_filter:
             # When filtering, use minimal parameters to avoid complexity error
             params = {
-                "$filter": filter_query,
+                "$filter": combined_filter,
                 "$top": top,
                 "$select": select_fields
                 # Skip $skip, $orderby, and $expand to avoid "too complex" error
@@ -125,7 +187,19 @@ def list_messages(
         response = session.get(url, params=params, headers=headers)
 
         if not response.ok:
-            handle_graph_error(response)
+            try:
+                handle_graph_error(response)
+            except OutlookError as e:
+                if combined_from_multiple_sources and response.status_code == 400:
+                    error_text = str(e).lower()
+                    if "too complex" in error_text or "inefficientfilter" in error_text:
+                        raise OutlookError(
+                            "Your filter_query combined with start_date/end_date/"
+                            "focused_only is too complex for Microsoft Graph. Try "
+                            "removing filter_query and using start_date/end_date/"
+                            "focused_only on their own, or simplify filter_query."
+                        )
+                raise
 
         messages = response.json().get("value", [])
         return [format_message(msg, detailed=include_body, include_body=include_body) for msg in messages]
@@ -157,7 +231,7 @@ def get_message_details(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/messages/{message_id}"
+        url = f"{GRAPH_ENDPOINT}/me/messages/{encode_path_id(message_id)}"
 
         # Build select fields based on include_body parameter
         if include_body:
@@ -287,7 +361,7 @@ def delete_message(current_user: str, message_id: str, access_token: str) -> Dic
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/messages/{message_id}"
+        url = f"{GRAPH_ENDPOINT}/me/messages/{encode_path_id(message_id)}"
         response = session.delete(url)
 
         if response.status_code == 204:
@@ -318,7 +392,7 @@ def get_attachments(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/messages/{message_id}/attachments"
+        url = f"{GRAPH_ENDPOINT}/me/messages/{encode_path_id(message_id)}/attachments"
         response = session.get(url)
 
         if not response.ok:
@@ -337,8 +411,11 @@ def download_attachment(
     """
     Downloads an attachment from a specific message.
     
-    For files under 7MB, returns base64-encoded content directly.
-    For larger files, returns a temporary download URL to avoid API Gateway limits.
+    File attachments are never returned inline. The bytes are fetched server-side
+    (using the Lambda's own Graph session), staged in S3, and returned as a
+    short-lived presigned URL (1 hour). This keeps the response far below the
+    Lambda response limit (6MB) regardless of attachment size. Fetch the URL
+    WITHOUT an Authorization header.
 
     Args:
         current_user: User identifier
@@ -355,8 +432,8 @@ def download_attachment(
         OutlookError: For other failures
     
     Notes:
-        - API Gateway has 10MB response limit, base64 adds ~33% overhead
-        - Files >7MB return download URLs instead of content
+        - Lambda response limit is 6MB, so content is never returned inline
+        - Every fileAttachment is returned as a presigned S3 URL
         - Supports fileAttachment types only
         - itemAttachment and referenceAttachment return appropriate guidance
     """
@@ -364,7 +441,7 @@ def download_attachment(
         session = get_ms_graph_session(current_user, integration_name, access_token)
         
         # Get attachment metadata
-        metadata_url = f"{GRAPH_ENDPOINT}/me/messages/{message_id}/attachments/{attachment_id}"
+        metadata_url = f"{GRAPH_ENDPOINT}/me/messages/{encode_path_id(message_id)}/attachments/{encode_path_id(attachment_id)}"
         metadata_response = session.get(metadata_url)
 
         if not metadata_response.ok:
@@ -376,10 +453,6 @@ def download_attachment(
         attachment_type = attachment_metadata.get("@odata.type")
         file_size = attachment_metadata.get("size", 0)
         
-        # API Gateway limit consideration: 10MB response limit
-        # Base64 adds ~33% overhead, so 7MB is safe limit
-        SIZE_LIMIT_BYTES = 7 * 1024 * 1024  # 7MB
-        
         if attachment_type == "#microsoft.graph.fileAttachment":
             result = {
                 "id": attachment_metadata.get("id"),
@@ -389,26 +462,38 @@ def download_attachment(
                 "isInline": attachment_metadata.get("isInline", False),
                 "lastModifiedDateTime": attachment_metadata.get("lastModifiedDateTime")
             }
-            
-            if file_size <= SIZE_LIMIT_BYTES:
-                # Small file - return base64 content directly
-                content_url = f"{GRAPH_ENDPOINT}/me/messages/{message_id}/attachments/{attachment_id}/$value"
-                content_response = session.get(content_url)
-                
-                if content_response.ok:
-                    import base64
-                    result["contentBytes"] = base64.b64encode(content_response.content).decode('utf-8')
-                    result["deliveryMethod"] = "direct_content"
-                else:
-                    # Fallback to contentBytes from metadata
-                    result["contentBytes"] = attachment_metadata.get("contentBytes")
-                    result["deliveryMethod"] = "metadata_content"
+            content_url = f"{GRAPH_ENDPOINT}/me/messages/{encode_path_id(message_id)}/attachments/{encode_path_id(attachment_id)}/$value"
+
+            # Fetch the bytes server-side (the Lambda holds the Graph session; callers
+            # only have an Amplify API key) and always deliver them via S3.
+            content_response = session.get(content_url)
+
+            if content_response.ok:
+                content = content_response.content
             else:
-                # Large file - return download URL to avoid API Gateway limits
-                result["downloadUrl"] = f"{GRAPH_ENDPOINT}/me/messages/{message_id}/attachments/{attachment_id}/$value"
-                result["deliveryMethod"] = "download_url"
-                result["note"] = f"File too large ({file_size:,} bytes) for direct API response. Use downloadUrl with authentication headers."
-                
+                # Fallback: Graph embeds contentBytes in the metadata response for
+                # small attachments. If that is not available either, surface the error.
+                content = None
+                embedded = attachment_metadata.get("contentBytes")
+                if embedded is not None:
+                    try:
+                        content = base64.b64decode(embedded)
+                    except (ValueError, TypeError):
+                        content = None
+                if content is None:
+                    handle_graph_error(content_response)
+
+            actual_size = len(content)
+            result["size"] = actual_size
+            result["downloadUrl"] = stage_attachment_in_s3(
+                current_user,
+                attachment_metadata.get("name") or "attachment",
+                attachment_metadata.get("contentType"),
+                content,
+            )
+            result["deliveryMethod"] = "presigned_url"
+            result["note"] = staged_attachment_note(actual_size)
+
             return result
             
         elif attachment_type == "#microsoft.graph.itemAttachment":
@@ -723,7 +808,7 @@ def update_message(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/messages/{message_id}"
+        url = f"{GRAPH_ENDPOINT}/me/messages/{encode_path_id(message_id)}"
         response = session.patch(url, json=changes)
         if not response.ok:
             handle_graph_error(response)
@@ -784,7 +869,7 @@ def create_draft(
         if reply_to_message_id:
             # ── Threaded reply draft ──
             # Step 1: createReply — gives us a draft in the same conversation thread
-            create_reply_url = f"{GRAPH_ENDPOINT}/me/messages/{reply_to_message_id}/createReply"
+            create_reply_url = f"{GRAPH_ENDPOINT}/me/messages/{encode_path_id(reply_to_message_id)}/createReply"
             reply_response = session.post(create_reply_url, json={})
             if not reply_response.ok:
                 handle_graph_error(reply_response)
@@ -795,7 +880,7 @@ def create_draft(
             # Step 2: PATCH the draft to set our actual body content
             if draft_id and body:
                 ct = "HTML" if use_html else "Text"
-                patch_url = f"{GRAPH_ENDPOINT}/me/messages/{draft_id}"
+                patch_url = f"{GRAPH_ENDPOINT}/me/messages/{encode_path_id(draft_id)}"
                 patch_payload = {
                     "body": {"contentType": ct, "content": body},
                 }
@@ -841,6 +926,123 @@ def create_draft(
         raise OutlookError(f"Network error while creating draft: {str(e)}")
 
 
+def update_draft(
+    current_user: str,
+    draft_id: str,
+    subject: Optional[str] = None,
+    body: Optional[str] = None,
+    content_type: str = "html",
+    to_recipients: Optional[List[str]] = None,
+    cc_recipients: Optional[List[str]] = None,
+    bcc_recipients: Optional[List[str]] = None,
+    importance: Optional[str] = None,
+    access_token: str = None,
+) -> Dict:
+    """
+    Edits an existing draft message. Only the fields that are supplied are changed;
+    a field left as None is not touched, and an empty recipient list clears that
+    recipient field.
+
+    Patching the body replaces the whole body. For a reply draft this includes the
+    quoted original message, so include the quote in the new body to keep it.
+
+    Args:
+        current_user: User identifier
+        draft_id: ID of the draft to edit
+        subject: New subject
+        body: New body content (markdown is converted to HTML when content_type is 'html')
+        content_type: Content type of body ('text' or 'html')
+        to_recipients: New list of primary recipient email addresses ([] clears)
+        cc_recipients: New list of CC recipient email addresses ([] clears)
+        bcc_recipients: New list of BCC recipient email addresses ([] clears)
+        importance: New importance level ('low', 'normal', 'high')
+        access_token: Optional access token
+
+    Returns:
+        Dict with message_id, subject, isDraft and updated_fields
+
+    Raises:
+        MessageNotFoundError / OutlookError: If the draft cannot be found
+        OutlookError: If nothing to change was supplied, the input is invalid, the
+            message is not a draft, or the update fails
+    """
+    if not isinstance(draft_id, str) or not draft_id.strip():
+        raise OutlookError("draft_id is required")
+    draft_id = draft_id.strip()
+
+    payload = {}
+    updated_fields = []
+
+    if subject is not None:
+        payload["subject"] = subject
+        updated_fields.append("subject")
+
+    if body is not None:
+        use_html = (content_type or "html").lower() == "html"
+        if use_html and body and not body.lstrip().startswith('<'):
+            body = markdown_to_html(body)
+        payload["body"] = {"contentType": "HTML" if use_html else "Text", "content": body}
+        updated_fields.append("body")
+
+    for field_name, graph_name, addresses in (
+        ("to_recipients", "toRecipients", to_recipients),
+        ("cc_recipients", "ccRecipients", cc_recipients),
+        ("bcc_recipients", "bccRecipients", bcc_recipients),
+    ):
+        if addresses is None:
+            continue
+        if not isinstance(addresses, list):
+            raise OutlookError(f"{field_name} must be a list of email addresses")
+        for addr in addresses:
+            if not isinstance(addr, str) or "@" not in addr:
+                raise OutlookError(f"Invalid email address format: {addr}")
+        payload[graph_name] = [{"emailAddress": {"address": addr}} for addr in addresses]
+        updated_fields.append(field_name)
+
+    if importance is not None:
+        normalized_importance = str(importance).strip().lower()
+        if normalized_importance not in ["low", "normal", "high"]:
+            raise OutlookError("Invalid importance level")
+        payload["importance"] = normalized_importance
+        updated_fields.append("importance")
+
+    if not payload:
+        raise OutlookError(
+            "No changes supplied: provide at least one of subject, body, "
+            "to_recipients, cc_recipients, bcc_recipients or importance"
+        )
+
+    try:
+        session = get_ms_graph_session(current_user, integration_name, access_token)
+        url = f"{GRAPH_ENDPOINT}/me/messages/{quote(draft_id, safe='')}"
+
+        # Only drafts can be edited; check before patching.
+        check = session.get(url, params={"$select": "id,isDraft,subject"})
+        if not check.ok:
+            handle_graph_error(check)
+        existing = check.json()
+        if existing.get("isDraft") is not True:
+            raise OutlookError("This message is not a draft; only drafts can be edited")
+
+        response = session.patch(url, json=payload)
+        if not response.ok:
+            handle_graph_error(response)
+
+        try:
+            updated = response.json() or {}
+        except ValueError:
+            updated = {}
+
+        return {
+            "message_id": updated.get("id") or existing.get("id") or draft_id,
+            "subject": updated.get("subject", payload.get("subject", existing.get("subject"))),
+            "isDraft": True,
+            "updated_fields": updated_fields,
+        }
+    except requests.RequestException as e:
+        raise OutlookError(f"Network error while updating draft: {str(e)}")
+
+
 def send_draft(current_user: str, message_id: str, access_token: str = None) -> Dict:
     """
     Sends a draft message.
@@ -858,7 +1060,7 @@ def send_draft(current_user: str, message_id: str, access_token: str = None) -> 
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/messages/{message_id}/send"
+        url = f"{GRAPH_ENDPOINT}/me/messages/{encode_path_id(message_id)}/send"
         response = session.post(url, json={})
         if response.status_code not in [202, 204]:
             handle_graph_error(response)
@@ -887,7 +1089,7 @@ def reply_to_message(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/messages/{message_id}/reply"
+        url = f"{GRAPH_ENDPOINT}/me/messages/{encode_path_id(message_id)}/reply"
         payload = {"comment": comment}
         response = session.post(url, json=payload)
         if not response.ok:
@@ -917,7 +1119,7 @@ def reply_all_message(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/messages/{message_id}/replyAll"
+        url = f"{GRAPH_ENDPOINT}/me/messages/{encode_path_id(message_id)}/replyAll"
         payload = {"comment": comment}
         response = session.post(url, json=payload)
         if not response.ok:
@@ -954,7 +1156,7 @@ def forward_message(
         raise OutlookError("At least one recipient is required to forward a message")
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/messages/{message_id}/forward"
+        url = f"{GRAPH_ENDPOINT}/me/messages/{encode_path_id(message_id)}/forward"
         payload = {
             "comment": comment,
             "toRecipients": [
@@ -992,7 +1194,7 @@ def move_message(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/messages/{message_id}/move"
+        url = f"{GRAPH_ENDPOINT}/me/messages/{encode_path_id(message_id)}/move"
         payload = {"destinationId": destination_folder_id}
         response = session.post(url, json=payload)
         if not response.ok:
@@ -1042,7 +1244,7 @@ def list_folders(current_user: str, access_token: str = None, include_child_fold
                 result.append(folder)
                 child_count = folder.get("childFolderCount", 0)
                 if child_count > 0:
-                    child_url = f"{GRAPH_ENDPOINT}/me/mailFolders/{folder['id']}/childFolders"
+                    child_url = f"{GRAPH_ENDPOINT}/me/mailFolders/{encode_path_id(folder['id'])}/childFolders"
                     children = fetch_with_children(child_url)
                     result.extend(children)
             return result
@@ -1072,13 +1274,123 @@ def get_folder_details(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/mailFolders/{folder_id}"
+        url = f"{GRAPH_ENDPOINT}/me/mailFolders/{encode_path_id(folder_id)}"
         response = session.get(url)
         if not response.ok:
             handle_graph_error(response)
         return response.json()
     except requests.RequestException as e:
         raise OutlookError(f"Network error while retrieving folder details: {str(e)}")
+
+
+MAX_MAIL_FOLDER_NAME_LENGTH = 255
+
+
+def _is_folder_exists_response(response: requests.Response) -> bool:
+    """True when a Graph error response means a folder with that name already exists."""
+    if response.status_code == 409:
+        return True
+    try:
+        error_code = (response.json() or {}).get("error", {}).get("code")
+    except ValueError:
+        return False
+    return error_code == "ErrorFolderExists"
+
+
+def _format_mail_folder(folder: Dict, created: bool) -> Dict:
+    return {
+        "id": folder.get("id"),
+        "displayName": folder.get("displayName"),
+        "parentFolderId": folder.get("parentFolderId"),
+        "created": created,
+    }
+
+
+def create_mail_folder(
+    current_user: str,
+    folder_name: str,
+    parent_folder_id: Optional[str] = None,
+    access_token: str = None,
+) -> Dict:
+    """
+    Creates a mail folder, either at the top level of the mailbox or as a child of
+    an existing folder. If a folder with that name already exists under the parent,
+    the existing folder is returned instead of an error.
+
+    Args:
+        current_user: User identifier
+        folder_name: Display name of the new folder
+        parent_folder_id: Optional parent folder ID or well-known name (e.g. "inbox").
+            Omit to create a top-level folder.
+        access_token: Optional access token
+
+    Returns:
+        Dict with id, displayName, parentFolderId and created (True if the folder
+        was created now, False if it already existed)
+
+    Raises:
+        OutlookError: If the name is invalid, the folder cannot be created, or a
+            name conflict is reported but the existing folder cannot be found
+    """
+    if not isinstance(folder_name, str) or not folder_name.strip():
+        raise OutlookError("folder_name is required and must not be empty")
+    folder_name = folder_name.strip()
+    if len(folder_name) > MAX_MAIL_FOLDER_NAME_LENGTH:
+        raise OutlookError(
+            f"folder_name is too long (maximum {MAX_MAIL_FOLDER_NAME_LENGTH} characters)"
+        )
+
+    parent_folder_id = parent_folder_id.strip() if isinstance(parent_folder_id, str) else None
+
+    try:
+        session = get_ms_graph_session(current_user, integration_name, access_token)
+
+        if parent_folder_id:
+            collection_url = (
+                f"{GRAPH_ENDPOINT}/me/mailFolders/"
+                f"{quote(parent_folder_id, safe='')}/childFolders"
+            )
+        else:
+            collection_url = f"{GRAPH_ENDPOINT}/me/mailFolders"
+
+        response = session.post(collection_url, json={"displayName": folder_name})
+
+        if response.ok:
+            return _format_mail_folder(response.json(), created=True)
+
+        # A name collision is an expected condition, not a failure: return the
+        # existing folder so re-running the same request is harmless. This must be
+        # checked before handle_graph_error, which would raise a generic error.
+        if not _is_folder_exists_response(response):
+            handle_graph_error(response)
+
+        try:
+            conflict_message = response.json().get("error", {}).get("message", "")
+        except ValueError:
+            conflict_message = ""
+
+        wanted = folder_name.casefold()
+        url = collection_url
+        while url:
+            lookup = session.get(
+                url,
+                params={"$top": 100, "includeHiddenFolders": "true"} if "?" not in url else None,
+            )
+            if not lookup.ok:
+                handle_graph_error(lookup)
+            data = lookup.json()
+            for folder in data.get("value", []):
+                if (folder.get("displayName") or "").casefold() == wanted:
+                    return _format_mail_folder(folder, created=False)
+            url = data.get("@odata.nextLink")
+
+        raise OutlookError(
+            f"Could not create mail folder '{folder_name}': Graph reported a name "
+            f"conflict but no existing folder with that name was found"
+            f"{': ' + conflict_message if conflict_message else ''}"
+        )
+    except requests.RequestException as e:
+        raise OutlookError(f"Network error while creating mail folder: {str(e)}")
 
 
 def add_attachment(
@@ -1110,7 +1422,7 @@ def add_attachment(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/messages/{message_id}/attachments"
+        url = f"{GRAPH_ENDPOINT}/me/messages/{encode_path_id(message_id)}/attachments"
         payload = {
             "@odata.type": "#microsoft.graph.fileAttachment",
             "name": name,
@@ -1146,7 +1458,7 @@ def delete_attachment(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/messages/{message_id}/attachments/{attachment_id}"
+        url = f"{GRAPH_ENDPOINT}/me/messages/{encode_path_id(message_id)}/attachments/{encode_path_id(attachment_id)}"
         response = session.delete(url)
         if response.status_code == 204:
             return {"status": "attachment deleted", "attachment_id": attachment_id}
@@ -1184,7 +1496,7 @@ def search_messages(
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
         if folder_id:
-            url = f"{GRAPH_ENDPOINT}/me/mailFolders/{folder_id}/messages"
+            url = f"{GRAPH_ENDPOINT}/me/mailFolders/{encode_path_id(folder_id)}/messages"
         else:
             url = f"{GRAPH_ENDPOINT}/me/messages"
 
@@ -1217,22 +1529,24 @@ def search_messages(
                 value = m.group(3)
 
                 if field == "from":
-                    filter_parts.append(f"from/emailAddress/address eq '{value}'")
+                    filter_parts.append(f"from/emailAddress/address eq '{_escape_odata_string(value)}'")
                 elif field == "subject":
-                    filter_parts.append(f"contains(subject, '{value}')")
+                    filter_parts.append(f"contains(subject, '{_escape_odata_string(value)}')")
                 elif field == "to":
-                    filter_parts.append(f"toRecipients/any(r: r/emailAddress/address eq '{value}')")
+                    filter_parts.append(
+                        f"toRecipients/any(r: r/emailAddress/address eq '{_escape_odata_string(value)}')"
+                    )
                 elif field == "received":
-                    if operator == ">=":
-                        filter_parts.append(f"receivedDateTime ge {value}")
-                    elif operator == "<=":
-                        filter_parts.append(f"receivedDateTime le {value}")
-                    elif operator == ">":
-                        filter_parts.append(f"receivedDateTime gt {value}")
-                    elif operator == "<":
-                        filter_parts.append(f"receivedDateTime lt {value}")
-                    else:
-                        filter_parts.append(f"receivedDateTime ge {value}")
+                    # (comparison, which edge of a date-only value to use)
+                    comparison, is_end = {
+                        ">=": ("ge", False),
+                        "<=": ("le", True),
+                        ">": ("gt", True),
+                        "<": ("lt", False),
+                    }.get(operator, ("ge", False))
+                    filter_parts.append(
+                        f"receivedDateTime {comparison} {_normalize_date_boundary(value, is_end)}"
+                    )
                 else:
                     # Unknown field — treat as keyword
                     remainder_tokens.append(value)

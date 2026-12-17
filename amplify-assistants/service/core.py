@@ -175,7 +175,7 @@ def extract_bedrock_kb_id(source):
 @required_env_vars({
     "ASSISTANTS_DYNAMODB_TABLE": [DynamoDBOperation.GET_ITEM, DynamoDBOperation.DELETE_ITEM],
     "ASSISTANT_LOOKUP_DYNAMODB_TABLE": [DynamoDBOperation.QUERY, DynamoDBOperation.DELETE_ITEM],
-    "OBJECT_ACCESS_DYNAMODB_TABLE": [DynamoDBOperation.GET_ITEM, DynamoDBOperation.DELETE_ITEM],
+    "OBJECT_ACCESS_DYNAMODB_TABLE": [DynamoDBOperation.GET_ITEM, DynamoDBOperation.DELETE_ITEM, DynamoDBOperation.QUERY],
 })
 @validated(op="delete")
 def delete_assistant(event, context, current_user, name, data):
@@ -299,12 +299,22 @@ def delete_assistant(event, context, current_user, name, data):
             except Exception as wf_err:
                 logger.warning("Could not delete workflow template %s (non-fatal): %s", workflow_template_id, wf_err)
 
+        # People it was shared with through the Share button. "Specific people" have no record on
+        # the assistant itself, and their path was already released above.
+        recipients = []
+        if not is_group_sys_user(data):
+            try:
+                recipients = assistant_recipients(existing_assistant, include_path_users=False)
+            except Exception as e:
+                logger.error("Error reading who has assistant %s: %s", assistant_public_id, e)
+
         # Now delete the assistant itself
         delete_assistant_by_public_id(assistants_table, assistant_public_id)
-        # remove permissions
+        # remove permissions: the owner's, everyone it was shared with, and any the caller listed
         delete_assistant_permissions_by_public_id(
-            assistant_public_id, [current_user] + users_who_have_perms
+            assistant_public_id, list(dict.fromkeys([current_user] + recipients + users_who_have_perms))
         )
+        # Recipients' access to the files is left alone, so copies they made keep working
         delete_assistant_permissions_by_id(existing_assistant["id"], current_user)
         logger.info("Assistant %s and all associated paths deleted successfully.", assistant_public_id)
 
@@ -332,7 +342,7 @@ def delete_assistant(event, context, current_user, name, data):
                 "instructions": "<instructions>",
                 "disclaimerHash": "348529340098580234959824580-pueiorupo4",
                 "coreHash": "eiouqent84832n8989pdeer",
-                "user": "yourEmail@vanderbilt.edu",
+                "user": "yourEmail@example.com",
                 "uri": null,
                 "createdAt": "2024-07-15T19:07:57",
                 "dataSources": [
@@ -593,7 +603,7 @@ def get_assistant(assistant_id):
             "tags": ["test"],
             "instructions": "Respond to user queries about general knowledge topics.",
             "disclaimer": "This assistant's responses are for informational purposes only.",
-            "dataSources": [{"id": "e48759073324384kjsf", "name": "api_paths_summary.csv", "type": "text/csv", "raw": "", "data": "", "key": "yourEmail@vanderbilt.edu/date/w3ou009we3.json", "metadata": {"name": "api_paths_summary.csv", "totalItems": 20, "locationProperties": ["row_number"], "contentKey": "yourEmail@vanderbilt.edu/date/w3ou009we3.json.content.json", "createdAt": "2024-07-15T18:58:24.912235", "totalTokens": 3750, "tags": [], "props": {}}}],
+            "dataSources": [{"id": "e48759073324384kjsf", "name": "api_paths_summary.csv", "type": "text/csv", "raw": "", "data": "", "key": "yourEmail@example.com/date/w3ou009we3.json", "metadata": {"name": "api_paths_summary.csv", "totalItems": 20, "locationProperties": ["row_number"], "contentKey": "yourEmail@example.com/date/w3ou009we3.json.content.json", "createdAt": "2024-07-15T18:58:24.912235", "totalTokens": 3750, "tags": [], "props": {}}}],
         }
     }
 
@@ -693,7 +703,8 @@ def get_assistant(assistant_id):
 )
 @required_env_vars({
     "ASSISTANTS_DYNAMODB_TABLE": [DynamoDBOperation.GET_ITEM, DynamoDBOperation.PUT_ITEM, DynamoDBOperation.QUERY],
-    "OBJECT_ACCESS_DYNAMODB_TABLE": [DynamoDBOperation.PUT_ITEM, DynamoDBOperation.GET_ITEM],
+    "OBJECT_ACCESS_DYNAMODB_TABLE": [DynamoDBOperation.PUT_ITEM, DynamoDBOperation.GET_ITEM, DynamoDBOperation.QUERY],
+    "ASSISTANT_LOOKUP_DYNAMODB_TABLE": [DynamoDBOperation.QUERY],
     "ASSISTANTS_ALIASES_DYNAMODB_TABLE": [DynamoDBOperation.PUT_ITEM, DynamoDBOperation.QUERY, DynamoDBOperation.UPDATE_ITEM],
 })
 @validated(op="create", support_polling=True)
@@ -1076,6 +1087,112 @@ def share_assistant(event, context, current_user, name, data):
         share_to_S3=share_to_s3,
         policy=policy,
     )
+
+
+# ── File access for people who have an assistant ─────────────────────────────────
+#
+# Copying an assistant checks that the copier can read every attached file. The Share
+# button grants recipients read on the files (share_assistant_with), but two other ways of
+# getting an assistant did not: the "Specific people" allow list on its path, and files the
+# owner attaches after it was shared. The helpers below grant read in those cases too.
+# File access given this way is never taken back (deleting the assistant leaves it).
+
+def _is_grantable_file(source):
+    source_id = (source or {}).get("id") or ""
+    return bool(source_id) and not source_id.startswith(("bedrock-kb://", "tag://", "http://", "https://")) \
+        and source.get("type") not in ("website/url", "website/sitemap")
+
+
+def assistant_file_keys(assistant_entry):
+    """Object-access keys of an assistant's files (attached and drive-integration files)."""
+    from service.drive_datasources import extract_drive_datasources
+
+    data = (assistant_entry or {}).get("data") or {}
+    sources = list((assistant_entry or {}).get("dataSources") or [])
+    try:
+        sources += extract_drive_datasources(data.get("integrationDriveData") or {})
+    except Exception as e:
+        logger.warning("Could not read drive data sources for file access: %s", e)
+    sources = [source for source in sources if _is_grantable_file(source)]
+    if not sources:
+        return []
+    keys = get_data_source_keys(copy.deepcopy(sources))
+    if not isinstance(keys, list):
+        logger.warning("Could not resolve file keys for assistant %s: %s", (assistant_entry or {}).get("assistantId"), keys)
+        return []
+    return list(dict.fromkeys(key for key in keys if key))
+
+
+def assistant_recipients(assistant_entry, include_path_users=True):
+    """
+    People the assistant is shared with: Share-button recipients and, unless
+    include_path_users is False, its "Specific people" list.
+    """
+    dynamodb = boto3.resource("dynamodb")
+    public_id = assistant_entry["assistantId"]
+    owner = assistant_entry.get("user")
+    users = set()
+
+    # Share button: a direct user record on the assistant's public id
+    object_access_table = dynamodb.Table(os.environ["OBJECT_ACCESS_DYNAMODB_TABLE"])
+    query = {"KeyConditionExpression": Key("object_id").eq(public_id)}
+    while True:
+        page = object_access_table.query(**query)
+        for record in page.get("Items", []):
+            if record.get("principal_type") == "user" and record.get("principal_id"):
+                users.add(record["principal_id"])
+        if "LastEvaluatedKey" not in page:
+            break
+        query["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+
+    # "Specific people": the allow list on the assistant's restricted path
+    if include_path_users:
+        lookup_table = dynamodb.Table(os.environ["ASSISTANT_LOOKUP_DYNAMODB_TABLE"])
+        for item in lookup_table.query(
+            IndexName="AssistantIdIndex", KeyConditionExpression=Key("assistantId").eq(public_id)
+        ).get("Items", []):
+            if not item.get("public", False):
+                users.update(user for user in (item.get("accessTo") or {}).get("users", []) if user)
+
+    users.discard(owner)
+    return sorted(users)
+
+
+def grant_file_read_access(grantor, users, keys):
+    """
+    Give each user read on each file key. Only files the grantor can share are granted
+    (owner or write, the same rule object-access applies), so nobody can pass on a file
+    they were only given read on. An existing record is never changed, so someone who
+    already has write or owner on a file keeps it.
+    """
+    users = [user for user in dict.fromkeys(users or []) if user and user != grantor]
+    if not users or not keys:
+        return
+    object_access_table = boto3.resource("dynamodb").Table(os.environ["OBJECT_ACCESS_DYNAMODB_TABLE"])
+    for key in keys:
+        grantor_record = object_access_table.get_item(Key={"object_id": key, "principal_id": grantor}).get("Item")
+        if not grantor_record or grantor_record.get("permission_level") not in ("owner", "write"):
+            logger.warning("%s cannot share file %s; not granting it", grantor, key)
+            continue
+        for user in users:
+            try:
+                object_access_table.put_item(
+                    Item={
+                        "object_id": key,
+                        "principal_id": user,
+                        "principal_type": "user",
+                        "object_type": "datasource",
+                        "permission_level": "read",
+                        "policy": "",
+                    },
+                    ConditionExpression="attribute_not_exists(principal_id)",
+                )
+            except ClientError as e:
+                if e.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                    logger.error("Error granting %s read on file %s: %s", user, key, e)
+            except Exception as e:
+                logger.error("Error granting %s read on file %s: %s", user, key, e)
+    logger.info("Granted read on %s file(s) to %s user(s)", len(keys), len(users))
 
 
 def share_assistant_with(
@@ -1691,6 +1808,17 @@ def create_or_update_assistant(
             # Update the latest alias to point to the new version
             update_assistant_latest_alias(assistant_public_id, new_item["id"], new_version)
 
+            # Files attached in this edit: give them to the people the assistant is already
+            # shared with, so they can still copy it. Group assistants rely on group membership.
+            if not is_group_user:
+                try:
+                    previous_keys = set(assistant_file_keys(existing_assistant))
+                    added_keys = [key for key in assistant_file_keys(new_item) if key not in previous_keys]
+                    if added_keys:
+                        grant_file_read_access(user_that_owns_the_assistant, assistant_recipients(new_item), added_keys)
+                except Exception as e:
+                    logger.error("Error granting recipients access to new files of %s: %s", assistant_public_id, e)
+
             # print(f"Indexing assistant {new_item['id']} for RAG")
 
             logger.debug("Added RAG entry for %s", new_item['id'])
@@ -1948,8 +2076,72 @@ def update_assistant_alias_by_type(assistant_public_id, new_id, version, alias_t
 
 
 
+# Layered Assistants live in their own table and use their own ID prefixes
+# (kept in sync with layered_assistants.py and layeredAssistantRouter.js).
+LAYERED_ASSISTANT_ID_PREFIXES = ("astr/", "astgr/")
+
+
+def _request_layered_assistant_access(dynamodb, object_access_table, assistant_id, current_user):
+    """
+    Grant the caller read access to a Layered Assistant (personal astr/ or group astgr/) that
+    its owner has made available on request. The grant is a single object-access row; the JS
+    layered router and dual retrieval honour it as a last resort after the owner, published-path
+    and (for group assistants) group-membership checks.
+    """
+    try:
+        layered_table = dynamodb.Table(os.environ["LAYERED_ASSISTANTS_DYNAMODB_TABLE"])
+        layered = layered_table.get_item(Key={"assistantId": assistant_id}).get("Item")
+
+        if not layered:
+            return {
+                "success": False,
+                "message": f"Assistant not found: {assistant_id}",
+            }
+
+        if not (layered.get("data") or {}).get("availableOnRequest"):
+            logger.warning("Layered assistant is not available for public request: %s", assistant_id)
+            return {
+                "success": False,
+                "message": f"Assistant is not available for public request: {assistant_id}",
+            }
+
+        # Never replace an existing row: the owner (or group system user) already holds an
+        # "owner" row, and a read grant would downgrade it. An existing row means the caller
+        # already has access, so a failed condition is treated as success.
+        try:
+            object_access_table.put_item(
+                Item={
+                    "object_id": assistant_id,
+                    "principal_id": current_user,
+                    "principal_type": "user",
+                    "object_type": "layered_assistant",
+                    "permission_level": "read",
+                    "policy": None,
+                },
+                ConditionExpression="attribute_not_exists(principal_id)",
+            )
+            logger.info("Granted read access on layered assistant %s to %s", assistant_id, current_user)
+        except ClientError as e:
+            if e.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                raise
+            logger.info("User %s already has access to layered assistant %s", current_user, assistant_id)
+
+        return {
+            "success": True,
+            "message": f"Assistant id is now available for chat requests via api access: {assistant_id}",
+        }
+
+    except Exception as e:
+        logger.error("Error requesting layered assistant access: %s", str(e))
+        return {
+            "success": False,
+            "message": f"Error verifying assistant id: {str(e)}",
+        }
+
+
 @required_env_vars({
     "ASSISTANTS_DYNAMODB_TABLE": [DynamoDBOperation.QUERY],
+    "LAYERED_ASSISTANTS_DYNAMODB_TABLE": [DynamoDBOperation.GET_ITEM],
     "OBJECT_ACCESS_DYNAMODB_TABLE": [DynamoDBOperation.PUT_ITEM],
     "ASSISTANTS_ALIASES_DYNAMODB_TABLE": [DynamoDBOperation.PUT_ITEM],
 })
@@ -1961,6 +2153,11 @@ def request_assistant_to_public_ast(event, context, current_user, name, data):
     dynamodb = boto3.resource("dynamodb")
     assistants_table = dynamodb.Table(os.environ["ASSISTANTS_DYNAMODB_TABLE"])
     object_access_table = dynamodb.Table(os.environ.get("OBJECT_ACCESS_DYNAMODB_TABLE"))
+
+    if isinstance(assistant_id, str) and assistant_id.startswith(LAYERED_ASSISTANT_ID_PREFIXES):
+        return _request_layered_assistant_access(
+            dynamodb, object_access_table, assistant_id, current_user
+        )
 
     try:
         # First, find the current version of the assistant
@@ -2034,6 +2231,7 @@ def request_assistant_to_public_ast(event, context, current_user, name, data):
 
 @required_env_vars({
     "ASSISTANTS_DYNAMODB_TABLE": [DynamoDBOperation.QUERY],
+    "LAYERED_ASSISTANTS_DYNAMODB_TABLE": [DynamoDBOperation.GET_ITEM],
 })
 @validated(op="lookup")
 def validate_assistant_id(event, context, current_user, name, data):
@@ -2041,9 +2239,24 @@ def validate_assistant_id(event, context, current_user, name, data):
     assistant_id = data["assistantId"]
 
     dynamodb = boto3.resource("dynamodb")
-    assistants_table = dynamodb.Table(os.environ["ASSISTANTS_DYNAMODB_TABLE"])
 
     try:
+        if isinstance(assistant_id, str) and assistant_id.startswith(LAYERED_ASSISTANT_ID_PREFIXES):
+            layered_table = dynamodb.Table(os.environ["LAYERED_ASSISTANTS_DYNAMODB_TABLE"])
+            layered = layered_table.get_item(Key={"assistantId": assistant_id}).get("Item")
+            if not layered:
+                logger.warning("Layered assistant not found: %s", assistant_id)
+                return {
+                    "success": False,
+                    "message": f"Assistant not found: {assistant_id}",
+                }
+            logger.info("Assistant id is a valid layered assistant: %s", assistant_id)
+            return {
+                "success": True,
+                "message": f"Assistant id is a valid assistant: {assistant_id}",
+            }
+
+        assistants_table = dynamodb.Table(os.environ["ASSISTANTS_DYNAMODB_TABLE"])
         # First, find the current version of the assistant
         existing_assistant = get_most_recent_assistant_version(
             assistants_table, assistant_id

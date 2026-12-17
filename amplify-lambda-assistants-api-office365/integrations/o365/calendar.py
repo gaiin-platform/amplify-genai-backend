@@ -3,6 +3,7 @@ import requests
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from integrations.oauth import get_ms_graph_session
+from integrations.o365.graph_path import encode_path_id
 from integrations.o365.admin_config import get_default_timezone_windows, get_default_timezone_iana
 from typing import Dict, List, Optional
 import base64
@@ -132,7 +133,7 @@ def create_event(
 
         # Determine the endpoint based on calendar_id
         if calendar_id:
-            url = f"{GRAPH_ENDPOINT}/me/calendars/{calendar_id}/events"
+            url = f"{GRAPH_ENDPOINT}/me/calendars/{encode_path_id(calendar_id)}/events"
         else:
             url = f"{GRAPH_ENDPOINT}/me/events"
 
@@ -155,7 +156,7 @@ def update_event(current_user, event_id, updated_fields, access_token):
 
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/events/{event_id}"
+        url = f"{GRAPH_ENDPOINT}/me/events/{encode_path_id(event_id)}"
 
         # Validate datetime formats if present
         for time_field in ["start", "end"]:
@@ -181,7 +182,7 @@ def update_event(current_user, event_id, updated_fields, access_token):
 def delete_event(current_user, event_id, access_token):
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/events/{event_id}"
+        url = f"{GRAPH_ENDPOINT}/me/events/{encode_path_id(event_id)}"
         response = session.delete(url)
 
         if response.status_code == 204:
@@ -207,7 +208,7 @@ def get_event_details(current_user, event_id, access_token, user_timezone: str =
         user_timezone = get_default_timezone_windows()
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/events/{event_id}"
+        url = f"{GRAPH_ENDPOINT}/me/events/{encode_path_id(event_id)}"
 
         # Add timezone preference header to get event in user's timezone
         headers = {}
@@ -461,7 +462,7 @@ def list_calendars(
                     continue
                 # Get calendars for this group
                 group_calendars_url = (
-                    f"{GRAPH_ENDPOINT}/me/calendarGroups/{group_id}/calendars"
+                    f"{GRAPH_ENDPOINT}/me/calendarGroups/{encode_path_id(group_id)}/calendars"
                 )
                 group_cal_response = session.get(group_calendars_url)
                 logger.debug("Group Calendars Response: %s", group_cal_response.json())
@@ -642,7 +643,7 @@ def delete_calendar(current_user: str, calendar_id: str, access_token: str) -> D
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/calendars/{calendar_id}"
+        url = f"{GRAPH_ENDPOINT}/me/calendars/{encode_path_id(calendar_id)}"
 
         response = session.delete(url)
         if response.status_code == 204:
@@ -681,7 +682,7 @@ def respond_to_event(
 
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/events/{event_id}/{response_type}"
+        url = f"{GRAPH_ENDPOINT}/me/events/{encode_path_id(event_id)}/{response_type}"
 
         body = {"sendResponse": send_response}
         if comment:
@@ -951,7 +952,7 @@ def update_recurring_event(
 
         # For single occurrence, use the occurrence ID directly
         # For series, append /series to the endpoint
-        url = f"{GRAPH_ENDPOINT}/me/events/{event_id}"
+        url = f"{GRAPH_ENDPOINT}/me/events/{encode_path_id(event_id)}"
         if update_type == "series":
             url += "/series"
 
@@ -989,7 +990,7 @@ def add_attachment(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/events/{event_id}/attachments"
+        url = f"{GRAPH_ENDPOINT}/me/events/{encode_path_id(event_id)}/attachments"
 
         attachment_body = {
             "@odata.type": "#microsoft.graph.fileAttachment",
@@ -1022,7 +1023,7 @@ def get_attachments(current_user: str, event_id: str, access_token: str) -> List
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/events/{event_id}/attachments"
+        url = f"{GRAPH_ENDPOINT}/me/events/{encode_path_id(event_id)}/attachments"
 
         response = session.get(url)
 
@@ -1051,7 +1052,7 @@ def delete_attachment(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/events/{event_id}/attachments/{attachment_id}"
+        url = f"{GRAPH_ENDPOINT}/me/events/{encode_path_id(event_id)}/attachments/{encode_path_id(attachment_id)}"
 
         response = session.delete(url)
 
@@ -1079,7 +1080,7 @@ def get_calendar_permissions(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/calendars/{calendar_id}/calendarPermissions"
+        url = f"{GRAPH_ENDPOINT}/me/calendars/{encode_path_id(calendar_id)}/calendarPermissions"
 
         response = session.get(url)
 
@@ -1120,7 +1121,7 @@ def share_calendar(
 
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/calendars/{calendar_id}/calendarPermissions"
+        url = f"{GRAPH_ENDPOINT}/me/calendars/{encode_path_id(calendar_id)}/calendarPermissions"
 
         permission_body = {
             "emailAddress": {"address": user_email},
@@ -1154,7 +1155,7 @@ def remove_calendar_sharing(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/calendars/{calendar_id}/calendarPermissions/{permission_id}"
+        url = f"{GRAPH_ENDPOINT}/me/calendars/{encode_path_id(calendar_id)}/calendarPermissions/{encode_path_id(permission_id)}"
 
         response = session.delete(url)
 
@@ -1189,7 +1190,7 @@ def list_calendar_events(
         user_timezone = get_default_timezone_windows()
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/calendars/{calendar_id}/events"
+        url = f"{GRAPH_ENDPOINT}/me/calendars/{encode_path_id(calendar_id)}/events"
 
         # Add timezone preference header to get events in user's timezone
         headers = {}
@@ -1273,7 +1274,7 @@ def check_event_conflicts(
             try:
                 # Use calendarView to get events in the time range
                 url = (
-                    f"{GRAPH_ENDPOINT}/me/calendars/{calendar_id}/calendarView?"
+                    f"{GRAPH_ENDPOINT}/me/calendars/{encode_path_id(calendar_id)}/calendarView?"
                     f"startDateTime={proposed_start_time}&endDateTime={proposed_end_time}"
                 )
 
@@ -1287,7 +1288,7 @@ def check_event_conflicts(
                 if conflicts:
                     # Get calendar name for better reporting
                     try:
-                        cal_url = f"{GRAPH_ENDPOINT}/me/calendars/{calendar_id}"
+                        cal_url = f"{GRAPH_ENDPOINT}/me/calendars/{encode_path_id(calendar_id)}"
                         cal_response = session.get(cal_url)
                         if cal_response.ok:
                             cal_info = cal_response.json()

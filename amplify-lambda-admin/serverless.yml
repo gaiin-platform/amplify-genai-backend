@@ -15,7 +15,7 @@ custom:
   stageVars: ${file(../var/${self:provider.stage}-var.yml)}
   depName: ${self:custom.stageVars.DEP_NAME}
   pythonRequirements:
-    dockerizePip: non-linux 
+    dockerizePip: true
   stages:
     - dev
     - staging
@@ -290,6 +290,7 @@ resources:
                 - dynamodb:Query
                 - dynamodb:Scan
                 - dynamodb:GetItem
+                - dynamodb:BatchGetItem   # get_configs reads every admin config row in one call
                 - dynamodb:PutItem
                 - dynamodb:UpdateItem
                 - s3:ListBucket

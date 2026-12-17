@@ -480,7 +480,7 @@ def handle_event(
 
         model = metadata.get("model")
 
-        operations = metadata.get("operations", [])
+        operations = list(metadata.get("operations") or [])
         if "assistant" in metadata:
             assistant = metadata["assistant"]
             # enforce assistant selected model
@@ -490,7 +490,6 @@ def handle_event(
                 )
                 model = assistant["data"]["model"]
 
-            logger.info("Assistant metadata: %s", assistant)
             if assistant["instructions"]:
                 logger.info(
                     "Adding assistant instructions to goals: %s", assistant['instructions']
@@ -499,8 +498,10 @@ def handle_event(
                     Goal(name="Instructions:", description=assistant["instructions"])
                 )
             ops = assistant.get("data", {}).get("operations", [])
-            logger.info("Assistant operations: %s", ops)
-            operations.extend(ops)
+            # The turn or scheduled task can bind its own values for the same
+            # operation. Keep that definition when adding assistant defaults.
+            selected_names = {op.get("name") for op in operations}
+            operations.extend(op for op in ops if op.get("name") not in selected_names)
 
         # Convert skills from metadata to Goals
         # Skills are passed from amplify-lambda-js when invoking the agent

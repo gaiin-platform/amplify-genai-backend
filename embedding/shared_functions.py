@@ -48,6 +48,24 @@ class PROVIDERS(Enum):
 # for longer (and the client slows itself down) before a chunk is given up on, because one failed chunk fails the document.
 BEDROCK_CONFIG = Config(retries={"mode": "adaptive", "max_attempts": 10})
 
+# Phrases the AWS SDKs and Bedrock use when a call was refused only because too many were sent at once. Such a call
+# succeeds later, so the work is retried (queue backoff) instead of failing the document.
+THROTTLE_MARKERS = (
+    "ThrottlingException",
+    "TooManyRequestsException",
+    "ProvisionedThroughputExceededException",
+    "RequestLimitExceeded",
+    "Too many requests",
+    "Rate exceeded",
+)
+
+
+def is_throttle_error(error):
+    """True when an error (exception or message text) means the service was only busy, not that the input was bad."""
+    text = str(error)
+    return any(marker in text for marker in THROTTLE_MARKERS)
+
+
 embedding_model_name = None
 embedding_provider = None
 qa_provider = None

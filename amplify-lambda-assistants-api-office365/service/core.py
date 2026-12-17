@@ -78,6 +78,7 @@ from integrations.o365.onenote import (
 from integrations.o365.outlook import (
     add_attachment,
     create_draft,
+    create_mail_folder,
     delete_attachment,
     delete_message,
     download_attachment,
@@ -92,6 +93,7 @@ from integrations.o365.outlook import (
     search_messages,
     send_draft,
     send_mail,
+    update_draft,
     update_message,
 )
 from integrations.o365.outlook import get_attachments as get_attachments_outlook
@@ -168,6 +170,7 @@ from integrations.o365.shared_inbox import (
     search_shared_mailbox_messages,
     list_shared_mailbox_folders,
     create_shared_mailbox_draft,
+    update_shared_mailbox_draft,
     delete_shared_mailbox_draft,
     add_shared_mailbox_draft_attachment,
     move_shared_mailbox_message,
@@ -928,7 +931,10 @@ def update_range_handler(current_user, data):
                 "description": "Number of messages to skip",
                 "default": 0,
             },
-            "filter_query": {"type": "string", "description": "OData filter query"},
+            "filter_query": {
+                "type": "string",
+                "description": "OData $filter query. Date/time literals MUST be ISO 8601 with a timezone, in the form yyyy-MM-ddTHH:mm:ssZ or yyyy-MM-ddTHH:mm:ss+HH:mm (the colon in the offset is required), e.g. receivedDateTime ge 2026-08-16T13:33:00Z or receivedDateTime ge 2026-08-16T08:33:00-05:00; do not put quotes around them. Prefer start_date/end_date for date ranges. If start_date, end_date, and/or focused_only are also provided, this is ANDed together with the clauses they generate (may be too complex for the Graph API if all are combined — see start_date/end_date/focused_only for a simpler alternative).",
+            },
             "include_body": {
                 "type": "boolean",
                 "description": "Whether to include message body and bodyPreview",
@@ -938,12 +944,34 @@ def update_range_handler(current_user, data):
                 "type": "string",
                 "description": "User's preferred timezone in Windows format (e.g., 'Central Standard Time', 'Eastern Standard Time') (optional, defaults to system-configured timezone)",
             },
+            "start_date": {
+                "type": "string",
+                "description": "Only include messages received on or after this date/time. ISO 8601 date or datetime (e.g. '2024-01-01' or '2024-01-01T00:00:00Z'). Combined with filter_query via AND if both are provided.",
+            },
+            "end_date": {
+                "type": "string",
+                "description": "Only include messages received on or before this date/time. ISO 8601 date or datetime (e.g. '2024-01-31' or '2024-01-31T23:59:59Z'). Combined with filter_query via AND if both are provided.",
+            },
+            "focused_only": {
+                "type": "boolean",
+                "description": "If true, only include messages Outlook classifies as 'Focused', excluding the 'Other' inbox (promotions, clutter, etc.).",
+                "default": False,
+            },
         },
     },
 )
 def list_messages_handler(current_user, data):
     return common_handler(
-        list_messages, folder_id="Inbox", top=10, skip=0, filter_query=None, include_body=False, user_timezone=None
+        list_messages,
+        folder_id="Inbox",
+        top=10,
+        skip=0,
+        filter_query=None,
+        include_body=False,
+        user_timezone=None,
+        start_date=None,
+        end_date=None,
+        focused_only=False,
     )(current_user, data)
 
 
@@ -1054,7 +1082,7 @@ def get_attachments_handler(current_user, data):
     path="/microsoft/integrations/download_attachment",
     tags=["default", "integration", "microsoft_outlook", "microsoft_outlook_read"],
     name="microsoftDownloadAttachment",
-    description="Downloads a specific attachment from a message. Files under 7MB return base64 content directly. Larger files return download URLs to avoid API Gateway limits.",
+    description="Downloads a specific attachment from a message. The file is never returned inline: it is staged in S3 and returned as a short-lived (1 hour) presigned downloadUrl (deliveryMethod \"presigned_url\"). Fetch the URL without an Authorization header.",
     parameters={
         "type": "object",
         "properties": {
@@ -2503,6 +2531,73 @@ def create_draft_handler(current_user, data):
 
 
 @api_tool(
+    path="/microsoft/integrations/update_draft",
+    tags=["default", "integration", "microsoft_outlook", "microsoft_outlook_write"],
+    name="microsoftUpdateDraft",
+    description="Edits an existing draft email message. Only the fields you supply are changed; omitted fields are left as they are, "
+    "and an empty list for a recipient field clears it. Refuses to edit a message that is not a draft. "
+    "A new body replaces the entire body. For a reply draft this includes the quoted original message, "
+    "so first read the draft with microsoftGetMessageDetails and include the quoted text in the new body if it should be kept.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "draft_id": {
+                "type": "string",
+                "description": "ID of the draft to edit (required)",
+            },
+            "subject": {
+                "type": "string",
+                "description": "New subject (optional)",
+            },
+            "body": {
+                "type": "string",
+                "description": "New body content, replacing the whole existing body (optional)",
+            },
+            "content_type": {
+                "type": "string",
+                "enum": ["text", "html"],
+                "default": "html",
+                "description": "Content type of body (text or html) (optional, defaults to html)",
+            },
+            "to_recipients": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "New list of recipient email addresses; an empty list clears the field (optional)",
+            },
+            "cc_recipients": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "New list of CC email addresses; an empty list clears the field (optional)",
+            },
+            "bcc_recipients": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "New list of BCC email addresses; an empty list clears the field (optional)",
+            },
+            "importance": {
+                "type": "string",
+                "enum": ["low", "normal", "high"],
+                "description": "New importance (optional)",
+            },
+        },
+        "required": ["draft_id"],
+    },
+)
+def update_draft_handler(current_user, data):
+    return common_handler(
+        update_draft,
+        draft_id=None,
+        subject=None,
+        body=None,
+        content_type="html",
+        to_recipients=None,
+        cc_recipients=None,
+        bcc_recipients=None,
+        importance=None,
+    )(current_user, data)
+
+
+@api_tool(
     path="/microsoft/integrations/send_draft",
     tags=["default", "integration", "microsoft_outlook", "microsoft_outlook_write"],
     name="microsoftSendDraft",
@@ -2647,6 +2742,35 @@ def get_folder_details_handler(current_user, data):
 
 
 @api_tool(
+    path="/microsoft/integrations/create_mail_folder",
+    tags=["default", "integration", "microsoft_outlook", "microsoft_outlook_write"],
+    name="microsoftCreateMailFolder",
+    description="Creates an Outlook mail folder, either at the top level of the mailbox or as a subfolder of an existing folder. "
+    "Returns the folder id, which can be passed to microsoftMoveMessage as destination_folder_id. "
+    "If a folder with that name already exists under the parent, the existing folder is returned "
+    "(created is false) instead of an error.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "folder_name": {
+                "type": "string",
+                "description": "Display name of the folder to create (required)",
+            },
+            "parent_folder_id": {
+                "type": "string",
+                "description": "Parent folder ID or well-known name such as inbox (optional; omit to create a top-level folder)",
+            },
+        },
+        "required": ["folder_name"],
+    },
+)
+def create_mail_folder_handler(current_user, data):
+    return common_handler(create_mail_folder, folder_name=None, parent_folder_id=None)(
+        current_user, data
+    )
+
+
+@api_tool(
     path="/microsoft/integrations/add_attachment",
     tags=["default", "integration", "microsoft_outlook", "microsoft_outlook_write"],
     name="microsoftAddAttachment",
@@ -2709,7 +2833,10 @@ def delete_attachment_handler(current_user, data):
     parameters={
         "type": "object",
         "properties": {
-            "search_query": {"type": "string", "description": "Search query"},
+            "search_query": {
+                "type": "string",
+                "description": "Search query: plain keywords, or KQL-style field filters (from:, to:, subject:, received:). For received: use ISO 8601 dates or date-times, e.g. received:>=2026-08-16 or received:>=2026-08-16T08:33:00-05:00 (offset with a colon, or Z for UTC).",
+            },
             "folder_id": {
                 "type": "string",
                 "description": "Optional folder ID to search within a specific folder only",
@@ -4019,7 +4146,7 @@ def create_document_handler(current_user, data):
             },
             "filter_query": {
                 "type": "string",
-                "description": "Optional OData filter query",
+                "description": "Optional OData $filter query. Date/time literals MUST be ISO 8601 with a timezone, in the form yyyy-MM-ddTHH:mm:ssZ or yyyy-MM-ddTHH:mm:ss+HH:mm (the colon in the offset is required), e.g. receivedDateTime ge 2026-08-16T13:33:00Z or receivedDateTime ge 2026-08-16T08:33:00-05:00; do not put quotes around them.",
             },
             "include_body": {
                 "type": "boolean",
@@ -4108,7 +4235,7 @@ def get_shared_mailbox_attachments_handler(current_user, data):
     path="/microsoft/integrations/download_shared_mailbox_attachment",
     tags=["default", "integration", "microsoft_exchange", "microsoft_exchange_read"],
     name="microsoftDownloadSharedMailboxAttachment",
-    description="Downloads a specific attachment from a message in a shared Exchange mailbox. Files under 7MB return base64-encoded content directly. Larger files return a download URL to avoid API Gateway limits.",
+    description="Downloads a specific attachment from a message in a shared Exchange mailbox. The file is never returned inline: it is staged in S3 and returned as a short-lived (1 hour) presigned downloadUrl (deliveryMethod \"presigned_url\"). Fetch the URL without an Authorization header.",
     parameters={
         "type": "object",
         "properties": {
@@ -4151,7 +4278,7 @@ def download_shared_mailbox_attachment_handler(current_user, data):
             },
             "search_query": {
                 "type": "string",
-                "description": "Search query string (KQL or simple text)",
+                "description": "Search text. The whole string is sent to Microsoft Graph as one quoted phrase.",
             },
             "top": {
                 "type": "integer",
@@ -4268,6 +4395,78 @@ def create_shared_mailbox_draft_handler(current_user, data):
         bcc_recipients=None,
         importance="normal",
         content_type="text",
+    )(current_user, data)
+
+
+@api_tool(
+    path="/microsoft/integrations/update_shared_mailbox_draft",
+    tags=["default", "integration", "microsoft_exchange", "microsoft_exchange_write"],
+    name="microsoftUpdateSharedMailboxDraft",
+    description="Edits an existing draft email message in a shared Exchange mailbox. Only the fields you supply are changed; "
+    "omitted fields are left as they are, and an empty list for a recipient field clears it. Refuses to edit a message that is not a draft. "
+    "A new body replaces the entire body. For a reply draft this includes the quoted original message, "
+    "so first read the draft with microsoftGetSharedMailboxMessage and include the quoted text in the new body if it should be kept.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "mailbox_email": {
+                "type": "string",
+                "description": "Email address of the shared mailbox (e.g. support@example.com)",
+            },
+            "draft_id": {
+                "type": "string",
+                "description": "Graph API message ID of the draft to edit (required)",
+            },
+            "subject": {
+                "type": "string",
+                "description": "New subject (optional)",
+            },
+            "body": {
+                "type": "string",
+                "description": "New body content, replacing the whole existing body (optional)",
+            },
+            "content_type": {
+                "type": "string",
+                "enum": ["text", "html"],
+                "default": "html",
+                "description": "Content type of body (text or html) (optional, defaults to html)",
+            },
+            "to_recipients": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "New list of recipient email addresses; an empty list clears the field (optional)",
+            },
+            "cc_recipients": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "New list of CC email addresses; an empty list clears the field (optional)",
+            },
+            "bcc_recipients": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "New list of BCC email addresses; an empty list clears the field (optional)",
+            },
+            "importance": {
+                "type": "string",
+                "enum": ["low", "normal", "high"],
+                "description": "New importance (optional)",
+            },
+        },
+        "required": ["mailbox_email", "draft_id"],
+    },
+)
+def update_shared_mailbox_draft_handler(current_user, data):
+    return common_handler(
+        update_shared_mailbox_draft,
+        mailbox_email=None,
+        draft_id=None,
+        subject=None,
+        body=None,
+        content_type="html",
+        to_recipients=None,
+        cc_recipients=None,
+        bcc_recipients=None,
+        importance=None,
     )(current_user, data)
 
 

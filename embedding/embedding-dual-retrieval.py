@@ -815,6 +815,27 @@ def assistant_owns_datasources(assistant_public_id, data_source_ids):
         return owned, list(data_source_ids)
 
 
+def _has_object_access_grant(object_id, current_user):
+    """
+    True when current_user holds an object-access grant (read/write/owner) on object_id.
+    Used as a last resort for Layered Assistants: a caller who requested access
+    (availableOnRequest) has a grant but no published-path entry.
+    """
+    try:
+        table = boto3.resource("dynamodb").Table(object_access_table)
+        response = table.query(
+            KeyConditionExpression=Key("object_id").eq(object_id)
+            & Key("principal_id").eq(current_user)
+        )
+        return any(
+            item.get("permission_level") in permission_levels
+            for item in response.get("Items", [])
+        )
+    except Exception as e:
+        logger.error(f"Error checking object access grant for {object_id}: {str(e)}")
+        return False
+
+
 def classify_ast_src_ids_by_access(raw_ast_src_ids, current_user, token):
     """
     For each ast key → datasource list decide whether the current user can read
@@ -898,8 +919,11 @@ def classify_ast_src_ids_by_access(raw_ast_src_ids, current_user, token):
         try:
             if layered_ast_id:
                 # ── LAYERED PATH ───────────────────────────────────────────────
-                # Gate 1: user access via the Layered Assistant's published path.
+                # Gate 1: user access via the Layered Assistant's published path (or a request-access grant).
                 has_access, _ = _check_user_has_ast_path_access(lookup_table, layered_ast_id, current_user, token)
+                if not has_access:
+                    # Last resort: a request-access grant on the layered assistant (no published path needed).
+                    has_access = _has_object_access_grant(layered_ast_id, current_user)
 
                 if has_access:
                     # Gate 2: verify the leaf assistant actually owns the datasources
@@ -2175,6 +2199,9 @@ def reset_embedding_status_to_starting(src_id):
     Reset the embedding status to 'starting' for a document to allow reprocessing.
     This is needed when manually re-queueing a failed embedding.
     Raises exceptions on failure to ensure the dual embeddings process stops.
+
+    Chunks that already completed keep their status: chunking reads this row and only writes the chunk files that are
+    not completed, so a retry embeds (and is billed for) the unfinished chunks only.
     """
     try:
         embedding_progress_table = os.environ["EMBEDDING_PROGRESS_TABLE"]
@@ -2192,11 +2219,15 @@ def reset_embedding_status_to_starting(src_id):
             existing_data = item.get("data", {})
             child_chunks = existing_data.get("childChunks", {})
             
-            # Rebuild child chunks with all statuses set to "starting"
+            # Unfinished chunks go back to "starting"; completed ones are kept so they are not embedded again
             updated_child_chunks = {}
+            kept = 0
             for chunk_id, chunk_data in child_chunks.items():
                 updated_chunk_data = chunk_data.copy() if isinstance(chunk_data, dict) else {}
-                updated_chunk_data["status"] = "starting"
+                if updated_chunk_data.get("status") == "completed":
+                    kept += 1
+                else:
+                    updated_chunk_data["status"] = "starting"
                 updated_child_chunks[chunk_id] = updated_chunk_data
             
             # Build update expression to reset parent status, terminated flag, and replace child chunks
@@ -2228,7 +2259,7 @@ def reset_embedding_status_to_starting(src_id):
                 ExpressionAttributeValues=expression_attribute_values
             )
             
-            logger.info(f"[RESET_STATUS] ✅ Successfully reset parent and {len(updated_child_chunks)} child chunks to 'starting' status for {src_id}")
+            logger.info(f"[RESET_STATUS] ✅ Reset parent and {len(updated_child_chunks) - kept} unfinished child chunks to 'starting' for {src_id}; {kept} completed chunks kept")
         else:
             logger.warning(f"[RESET_STATUS] No existing embedding progress found for {src_id} - will be created during processing")
             

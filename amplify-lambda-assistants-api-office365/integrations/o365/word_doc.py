@@ -3,6 +3,7 @@ import requests
 from typing import Dict, List, Optional
 import base64
 from integrations.oauth import get_ms_graph_session
+from integrations.o365.graph_path import encode_path_id
 
 integration_name = "microsoft_word"
 GRAPH_ENDPOINT = "https://graph.microsoft.com/v1.0"
@@ -116,7 +117,7 @@ def get_document_content(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/drive/items/{document_id}/content"
+        url = f"{GRAPH_ENDPOINT}/me/drive/items/{encode_path_id(document_id)}/content"
 
         response = session.get(url)
         if not response.ok:
@@ -144,7 +145,7 @@ def update_document_content(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/drive/items/{document_id}/content"
+        url = f"{GRAPH_ENDPOINT}/me/drive/items/{encode_path_id(document_id)}/content"
 
         headers = {
             "Content-Type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
@@ -175,7 +176,7 @@ def delete_document(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/drive/items/{document_id}"
+        url = f"{GRAPH_ENDPOINT}/me/drive/items/{encode_path_id(document_id)}"
 
         response = session.delete(url)
         if response.status_code == 204:
@@ -242,7 +243,7 @@ def share_document(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/drive/items/{document_id}/invite"
+        url = f"{GRAPH_ENDPOINT}/me/drive/items/{encode_path_id(document_id)}/invite"
 
         body = {
             "recipients": [{"email": user_email}],
@@ -276,7 +277,7 @@ def get_document_permissions(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/drive/items/{document_id}/permissions"
+        url = f"{GRAPH_ENDPOINT}/me/drive/items/{encode_path_id(document_id)}/permissions"
 
         response = session.get(url)
         if not response.ok:
@@ -305,7 +306,7 @@ def remove_permission(
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
         url = (
-            f"{GRAPH_ENDPOINT}/me/drive/items/{document_id}/permissions/{permission_id}"
+            f"{GRAPH_ENDPOINT}/me/drive/items/{encode_path_id(document_id)}/permissions/{encode_path_id(permission_id)}"
         )
 
         response = session.delete(url)
@@ -333,7 +334,7 @@ def get_document_versions(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/drive/items/{document_id}/versions"
+        url = f"{GRAPH_ENDPOINT}/me/drive/items/{encode_path_id(document_id)}/versions"
 
         response = session.get(url)
         if not response.ok:
@@ -372,14 +373,14 @@ def restore_version(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/drive/items/{document_id}/versions/{version_id}/restoreVersion"
+        url = f"{GRAPH_ENDPOINT}/me/drive/items/{encode_path_id(document_id)}/versions/{encode_path_id(version_id)}/restoreVersion"
 
         response = session.post(url)
         if not response.ok:
             handle_graph_error(response)
 
         # Get updated document details
-        doc_response = session.get(f"{GRAPH_ENDPOINT}/me/drive/items/{document_id}")
+        doc_response = session.get(f"{GRAPH_ENDPOINT}/me/drive/items/{encode_path_id(document_id)}")
         if not doc_response.ok:
             handle_graph_error(doc_response)
 
@@ -410,7 +411,7 @@ def add_comment(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/drive/items/{document_id}/comments"
+        url = f"{GRAPH_ENDPOINT}/me/drive/items/{encode_path_id(document_id)}/comments"
 
         body = {"content": text, "contentRange": content_range}
 
@@ -439,7 +440,7 @@ def get_document_statistics(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/drive/items/{document_id}/workbook/application/calculate"
+        url = f"{GRAPH_ENDPOINT}/me/drive/items/{encode_path_id(document_id)}/workbook/application/calculate"
 
         response = session.get(url)
         if not response.ok:
@@ -472,7 +473,7 @@ def search_document(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/drive/items/{document_id}/search(q='{search_text}')"
+        url = f"{GRAPH_ENDPOINT}/me/drive/items/{encode_path_id(document_id)}/search(q='{search_text}')"
 
         response = session.get(url)
         if not response.ok:
@@ -505,7 +506,7 @@ def apply_formatting(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/drive/items/{document_id}/content/ranges/format"
+        url = f"{GRAPH_ENDPOINT}/me/drive/items/{encode_path_id(document_id)}/content/ranges/format"
 
         body = {"range": format_range, "format": formatting}
 
@@ -534,7 +535,7 @@ def get_document_sections(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/drive/items/{document_id}/content/body/paragraphs"
+        url = f"{GRAPH_ENDPOINT}/me/drive/items/{encode_path_id(document_id)}/content/body/paragraphs"
 
         response = session.get(url)
         if not response.ok:
@@ -567,7 +568,7 @@ def insert_section(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/drive/items/{document_id}/content/body/insertParagraph"
+        url = f"{GRAPH_ENDPOINT}/me/drive/items/{encode_path_id(document_id)}/content/body/insertParagraph"
 
         body = {
             "content": content,
@@ -605,7 +606,7 @@ def replace_text(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/drive/items/{document_id}/content/replaceAll"
+        url = f"{GRAPH_ENDPOINT}/me/drive/items/{encode_path_id(document_id)}/content/replaceAll"
 
         body = {"searchText": search_text, "replaceText": replace_text}
 
@@ -642,7 +643,7 @@ def create_table(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/drive/items/{document_id}/content/body/insertTable"
+        url = f"{GRAPH_ENDPOINT}/me/drive/items/{encode_path_id(document_id)}/content/body/insertTable"
 
         body = {"rows": rows, "columns": columns}
         if position:
@@ -685,7 +686,7 @@ def update_table_cell(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/drive/items/{document_id}/content/tables/{table_id}/cell"
+        url = f"{GRAPH_ENDPOINT}/me/drive/items/{encode_path_id(document_id)}/content/tables/{encode_path_id(table_id)}/cell"
 
         body = {"row": row, "column": column, "content": content}
         if formatting:
@@ -724,7 +725,7 @@ def create_list(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/drive/items/{document_id}/content/body/insertList"
+        url = f"{GRAPH_ENDPOINT}/me/drive/items/{encode_path_id(document_id)}/content/body/insertList"
 
         body = {"items": items, "listType": list_type}
         if position:
@@ -756,7 +757,7 @@ def insert_page_break(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/drive/items/{document_id}/content/body/insertPageBreak"
+        url = f"{GRAPH_ENDPOINT}/me/drive/items/{encode_path_id(document_id)}/content/body/insertPageBreak"
 
         body = {}
         if position:
@@ -794,7 +795,7 @@ def set_header_footer(
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
         section = "header" if is_header else "footer"
-        url = f"{GRAPH_ENDPOINT}/me/drive/items/{document_id}/content/sections/0/{section}"
+        url = f"{GRAPH_ENDPOINT}/me/drive/items/{encode_path_id(document_id)}/content/sections/0/{section}"
 
         body = {"content": content}
 
@@ -831,7 +832,7 @@ def insert_image(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/me/drive/items/{document_id}/content/body/insertImage"
+        url = f"{GRAPH_ENDPOINT}/me/drive/items/{encode_path_id(document_id)}/content/body/insertImage"
 
         # Convert image to base64
         image_b64 = base64.b64encode(image_data).decode("utf-8")

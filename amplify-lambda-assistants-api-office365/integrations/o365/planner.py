@@ -2,7 +2,9 @@ import json
 import requests
 from typing import Dict, List, Optional, Union
 from datetime import datetime
+from urllib.parse import quote
 from integrations.oauth import get_ms_graph_session
+from integrations.o365.graph_path import encode_path_id
 
 # Planner tasks revolve around plans (which belong to Microsoft 365 Groups),
 # and buckets (a way to categorize tasks). The ETag is crucial for updates/deletes
@@ -85,7 +87,7 @@ def list_plans_in_group(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/groups/{group_id}/planner/plans"
+        url = f"{GRAPH_ENDPOINT}/groups/{encode_path_id(group_id)}/planner/plans"
         response = session.get(url)
 
         if not response.ok:
@@ -117,7 +119,7 @@ def list_buckets_in_plan(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/planner/plans/{plan_id}/buckets"
+        url = f"{GRAPH_ENDPOINT}/planner/plans/{encode_path_id(plan_id)}/buckets"
         response = session.get(url)
 
         if not response.ok:
@@ -153,7 +155,7 @@ def list_tasks_in_plan(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/planner/plans/{plan_id}/tasks"
+        url = f"{GRAPH_ENDPOINT}/planner/plans/{encode_path_id(plan_id)}/tasks"
         response = session.get(url)
 
         if not response.ok:
@@ -166,7 +168,7 @@ def list_tasks_in_plan(
             formatted_task = format_task(task)
             if include_details:
                 try:
-                    details = get_task_details(current_user, task["id"])
+                    details = get_task_details(current_user, task["id"], access_token)
                     formatted_task.update(details)
                 except TaskNotFoundError:
                     pass  # Skip details if task was deleted
@@ -271,7 +273,7 @@ def update_task(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/planner/tasks/{task_id}"
+        url = f"{GRAPH_ENDPOINT}/planner/tasks/{encode_path_id(task_id)}"
 
         headers = {"If-Match": e_tag}
 
@@ -321,7 +323,7 @@ def delete_task(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/planner/tasks/{task_id}"
+        url = f"{GRAPH_ENDPOINT}/planner/tasks/{encode_path_id(task_id)}"
 
         headers = {"If-Match": e_tag}
 
@@ -380,9 +382,41 @@ def format_task(task: Dict) -> Dict:
     }
 
 
-def get_task_details(current_user, task_id, access_token):
+def format_task_details(details: Dict) -> Dict:
+    """Format Planner task details (description and checklist) without Graph metadata."""
+    checklist = details.get("checklist") or {}
+    items = sorted(
+        checklist.items(),
+        key=lambda kv: (kv[1] or {}).get("orderHint", ""),
+    )
+    return {
+        "description": details.get("description") or "",
+        "checklist": [
+            {
+                "id": item_id,
+                "title": (item or {}).get("title", ""),
+                "isChecked": bool((item or {}).get("isChecked", False)),
+            }
+            for item_id, item in items
+        ],
+    }
+
+
+def get_task_details(current_user, task_id, access_token=None):
+    """
+    Fetches the description and checklist of a task.
+
+    Raises:
+        TaskNotFoundError: If the task no longer exists
+        PlannerError: For other Graph errors
+    """
     session = get_ms_graph_session(current_user, integration_name, access_token)
-    url = f"{GRAPH_ENDPOINT}/planner/tasks/{task_id}"
+    url = f"{GRAPH_ENDPOINT}/planner/tasks/{quote(str(task_id), safe='')}/details"
     response = session.get(url)
-    response.raise_for_status()
-    return response.json()
+
+    if response.status_code == 404:
+        raise TaskNotFoundError("Task not found")
+    if not response.ok:
+        handle_graph_error(response)
+
+    return format_task_details(response.json())

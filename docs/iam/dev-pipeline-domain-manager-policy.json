@@ -1,0 +1,21 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "CustomDomainReadForDomainManagerPlugin",
+      "Effect": "Allow",
+      "Action": "apigateway:GET",
+      "Resource": [
+        "arn:aws:apigateway:<REGION>::/domainnames/<DOMAIN_NAME>",
+        "arn:aws:apigateway:<REGION>::/domainnames/<DOMAIN_NAME>/basepathmappings",
+        "arn:aws:apigateway:<REGION>::/domainnames/<DOMAIN_NAME>/basepathmappings/*"
+      ]
+    },
+    {
+      "Sid": "CustomDomainResendBasePathMapping",
+      "Effect": "Allow",
+      "Action": "apigateway:PATCH",
+      "Resource": "arn:aws:apigateway:<REGION>::/domainnames/<DOMAIN_NAME>/basepathmappings/*"
+    }
+  ]
+}

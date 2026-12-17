@@ -315,6 +315,12 @@ export const withAssistantDataOverrides = (assistant, overrides) => {
     return {...assistant, data: {...(assistant.data || {}), ...overrides}};
 };
 
+/**
+ * Error for an assistant the caller cannot use. `statusCode` lets the router report it to API
+ * callers as a client error (404) instead of an anonymous failure.
+ */
+const assistantAccessError = (message) => Object.assign(new Error(message), { statusCode: 404 });
+
 export const chooseAssistantForRequest = async (account, _model, body, _dataSources, responseStream) => {
     // 🚀 BREAKTHROUGH: Direct streaming without LLM dependency
     logger.info(`Choose Assistant for Request `);
@@ -367,7 +373,7 @@ export const chooseAssistantForRequest = async (account, _model, body, _dataSour
             if (!leafId) {
                 // resolveLayeredAssistant already sent appropriate status to stream
                 if (body.options.api_accessed) {
-                    throw new Error("Provided Layered Assistant ID is invalid, inaccessible, or could not be routed.");
+                    throw assistantAccessError("Provided Layered Assistant ID is invalid, inaccessible, or could not be routed.");
                 }
                 // Leave selectedAssistant as null — falls through to defaultAssistant below
                 resolvedAssistantId = null;
@@ -391,7 +397,7 @@ export const chooseAssistantForRequest = async (account, _model, body, _dataSour
                 forceFlush(responseStream);
 
                 if (body.options.api_accessed) {
-                    throw new Error("Provided Assistant ID is invalid or user does not have access to this assistant.");
+                    throw assistantAccessError("Provided Assistant ID is invalid or user does not have access to this assistant.");
                 }
             }
         }

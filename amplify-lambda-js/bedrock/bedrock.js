@@ -2,7 +2,8 @@ import {sendStateEventToStream, sendErrorMessage} from "../common/streams.js";
 import {getLogger} from "../common/logging.js";
 import {logCriticalError} from "../common/criticalLogger.js";
 import { getBudgetTokens } from "../common/params.js";
-import { doesNotSupportImagesInstructions, additionalImageInstruction, getImageBase64Content } from "../datasource/datasources.js";
+import { doesNotSupportImagesInstructions, getImageBase64Content } from "../datasource/datasources.js";
+import { buildImageInstruction } from "../datasource/imageInstructions.js";
 import { BedrockRuntimeClient, ConverseStreamCommand } from "@aws-sdk/client-bedrock-runtime";
 import { NodeHttpHandler } from "@smithy/node-http-handler";
 import {trace} from "../common/trace.js";
@@ -11,6 +12,10 @@ import { extractBedrockResponseDiagnostics, captureRawResponseMiddleware, captur
 import { detectContextOverflow, parseGuardrailSizeError, shouldCriticalLogOverflow } from "../llm/contextOverflow.js";
 import { combineMessages } from "./combineMessages.js";
 import { addCachePoints, isCachePointRejection } from "./promptCache.js";
+import { shouldRetryBedrockStream, BEDROCK_RETRY_DELAY_MS, MAX_BEDROCK_STREAM_RETRIES } from "./transientErrors.js";
+import { clampToolSchemaLimits } from "./toolSchema.js";
+import { sanitizeOutputConfig } from "./outputConfig.js";
+import { disabledReasoningFields } from "./reasoningConfig.js";
 
 // Re-exported for callers/tests that import it from here.
 export { combineMessages };
@@ -163,21 +168,10 @@ export const chatBedrock = async (chatBody, writable, abortSignal = chatBody.abo
                 logger.info(`Extended thinking enabled with temperature=1.0, budget_tokens=${budget_tokens}, maxTokens=${maxTokens}`);
             }
         } else if (currentModel.supportsReasoning && disableReasoning && !hasTools) {
-            // GPT-5.6 uses the OpenAI reasoning shape on Bedrock Converse. Its
-            // effort value must be a string, including when reasoning is disabled.
-            // Other reasoning-capable Bedrock models retain the legacy shape.
+            // The "off" value is model-specific (GPT-5.6/6: effort "none"; Sonnet 5+: "between_tools",
+            // because Bedrock rejects "disabled" for it; others: "disabled"). See reasoningConfig.js.
             logger.info(`Extended thinking disabled by user (disableReasoning=true)`);
-            if (/^((us|global)\.)?openai\.gpt-(5\.6|6(\.\d+)?)-/i.test(currentModel.id)) {
-                input.additionalModelRequestFields = {
-                    "reasoning": { "effort": "none" }
-                };
-            } else {
-                input.additionalModelRequestFields = {
-                    "reasoning_config": {
-                        "type": "disabled"
-                    }
-                };
-            }
+            input.additionalModelRequestFields = disabledReasoningFields(currentModel.id);
         }
 
         if (currentModel.supportsSystemPrompts) {
@@ -233,7 +227,9 @@ export const chatBedrock = async (chatBody, writable, abortSignal = chatBody.abo
                             name: fn.name,
                             description: fn.description,
                             inputSchema: {
-                                json: fn.parameters || { type: "object", properties: {} }
+                                // Oversized maxLength (common in MCP file-upload tools) makes Bedrock
+                                // reject the whole request, so clamp it. See toolSchema.js.
+                                json: clampToolSchemaLimits(fn.parameters || { type: "object", properties: {} })
                             }
                         }
                     };
@@ -301,30 +297,46 @@ export const chatBedrock = async (chatBody, writable, abortSignal = chatBody.abo
             }
         });
 
-        let response;
-        try {
-            response = await client.send(
-                new ConverseStreamCommand(input),
-                abortSignal ? { abortSignal } : undefined
-            );
-        } catch (sendError) {
-            if (input === uncachedInput || !isCachePointRejection(sendError)) throw sendError;
-            logger.warn(`Bedrock rejected a cache point for ${currentModel.id}; retrying without prompt caching: ${sendError.message}`);
-            input = uncachedInput;
-            response = await client.send(
-                new ConverseStreamCommand(input),
-                abortSignal ? { abortSignal } : undefined
-            );
-        }
-
-        // Process stream events (SDK v3.1000+ returns parsed event objects directly)
-        for await (const event of response.stream) {
-            const jsonString = JSON.stringify(event);
-            // Debug: Log chunks that contain tool-related events
-            if (jsonString.includes('toolUse') || jsonString.includes('contentBlockStart') || jsonString.includes('contentBlockStop')) {
-                logger.debug(`🔧 Bedrock tool-related chunk: ${jsonString.substring(0, 500)}`);
+        const openStream = async () => {
+            try {
+                return await client.send(
+                    new ConverseStreamCommand(input),
+                    abortSignal ? { abortSignal } : undefined
+                );
+            } catch (sendError) {
+                if (input === uncachedInput || !isCachePointRejection(sendError)) throw sendError;
+                logger.warn(`Bedrock rejected a cache point for ${currentModel.id}; retrying without prompt caching: ${sendError.message}`);
+                input = uncachedInput;
+                return await client.send(
+                    new ConverseStreamCommand(input),
+                    abortSignal ? { abortSignal } : undefined
+                );
             }
-            writable.write(`data: ${jsonString}\n\n`);
+        };
+
+        // A provider-side failure before the first event reaches the client is sent once more (the SDK's own
+        // retries only cover the initial request, not an error frame inside an HTTP 200 stream).
+        for (let attempt = 0; ; attempt++) {
+            let eventsWritten = false;
+            try {
+                const response = await openStream();
+
+                // Process stream events (SDK v3.1000+ returns parsed event objects directly)
+                for await (const event of response.stream) {
+                    const jsonString = JSON.stringify(event);
+                    // Debug: Log chunks that contain tool-related events
+                    if (jsonString.includes('toolUse') || jsonString.includes('contentBlockStart') || jsonString.includes('contentBlockStop')) {
+                        logger.debug(`🔧 Bedrock tool-related chunk: ${jsonString.substring(0, 500)}`);
+                    }
+                    eventsWritten = true;
+                    writable.write(`data: ${jsonString}\n\n`);
+                }
+                break;
+            } catch (streamError) {
+                if (!shouldRetryBedrockStream({ error: streamError, eventsWritten, attempt, aborted: abortSignal?.aborted === true })) throw streamError;
+                logger.warn(`Bedrock ${currentModel.id} failed before sending anything (${String(streamError.message).split('\n')[0]}); retrying (${attempt + 1}/${MAX_BEDROCK_STREAM_RETRIES})`);
+                await new Promise(resolve => setTimeout(resolve, BEDROCK_RETRY_DELAY_MS + Math.floor(Math.random() * 250)));
+            }
         }
         writable.end();
          
@@ -412,54 +424,6 @@ export const chatBedrock = async (chatBody, writable, abortSignal = chatBody.abo
     }
 }
 
-
-/**
- * Recursively ensures all JSON Schema objects have additionalProperties: false,
- * and that any schema values that were JSON-encoded strings are parsed into objects.
- * Bedrock requires both of these for structured output validation.
- */
-function enforceAdditionalPropertiesFalse(schema) {
-    if (!schema || typeof schema !== 'object') return schema;
-    if (Array.isArray(schema)) return schema.map(enforceAdditionalPropertiesFalse);
-
-    const result = {};
-    for (const [key, value] of Object.entries(schema)) {
-        result[key] = enforceAdditionalPropertiesFalse(value);
-    }
-
-    if (result.type === 'object') {
-        result.additionalProperties = false;
-    }
-    return result;
-}
-
-function sanitizeOutputConfig(outputConfig) {
-    if (!outputConfig) return outputConfig;
-
-    try {
-        const config = JSON.parse(JSON.stringify(outputConfig)); // deep clone
-
-        const jsonSchema = config?.textFormat?.type?.json_schema?.structure?.jsonSchema;
-        if (jsonSchema) {
-            // schema may have been serialized as a JSON string — parse it first
-            if (typeof jsonSchema.schema === 'string') {
-                try {
-                    jsonSchema.schema = JSON.parse(jsonSchema.schema);
-                } catch (e) {
-                    logger.warn('[Bedrock] outputConfig jsonSchema.schema was a string but failed to parse:', e.message);
-                }
-            }
-            // Recursively inject additionalProperties: false on all object types
-            if (jsonSchema.schema && typeof jsonSchema.schema === 'object') {
-                jsonSchema.schema = enforceAdditionalPropertiesFalse(jsonSchema.schema);
-            }
-        }
-        return config;
-    } catch (e) {
-        logger.warn('[Bedrock] Failed to sanitize outputConfig, using original:', e.message);
-        return outputConfig;
-    }
-}
 
 async function sanitizeMessages(messages, imageSources, model, responseStream) {
     if (!messages) return messages;
@@ -570,11 +534,12 @@ async function includeImageSources(dataSources, messages, responseStream) {
     });
 
     // Process all images in parallel for faster execution
-    const imagePromises = dataSources.map(async (ds) => {
+    const imagePromises = dataSources.map(async (ds, idx) => {
         try {
             const encoded_image = await getImageBase64Content(ds);
             if (encoded_image) {
                 return {
+                    filename: imageFilenames[idx],
                     ds: {...ds, contentKey: extractKey(ds.id)},
                     imageData: {
                         "image": {
@@ -589,7 +554,7 @@ async function includeImageSources(dataSources, messages, responseStream) {
         } catch (err) {
             logger.info("Failed to get base64 encoded image: ", ds);
         }
-        return null;
+        return { filename: imageFilenames[idx], unavailable: true };
     });
 
     const results = await Promise.all(imagePromises);
@@ -597,9 +562,15 @@ async function includeImageSources(dataSources, messages, responseStream) {
     let imageMessageContent = [[]];
     let listIdx = 0;
 
+    const loadedImageFilenames = [];
+    const unavailableImageFilenames = [];
+
     // Process results
     for (const result of results) {
-        if (result) {
+        if (result.unavailable) {
+            unavailableImageFilenames.push(result.filename);
+        } else {
+            loadedImageFilenames.push(result.filename);
             retrievedImages.push(result.ds);
             // only 20 per content allowed
             if (imageMessageContent[listIdx].length > 19) {
@@ -620,7 +591,7 @@ async function includeImageSources(dataSources, messages, responseStream) {
     let content = messages[msgLen]['content'];
 
 
-    content.push({ "text": additionalImageInstruction(imageFilenames)});
+    content.push({ "text": buildImageInstruction(loadedImageFilenames, unavailableImageFilenames)});
     content = [...content, ...imageMessageContent[0]];
     messages[msgLen]['content'] = content;
     if (listIdx > 0) {

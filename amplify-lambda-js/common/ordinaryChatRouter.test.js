@@ -23,7 +23,9 @@ import {
     isEligibleOrdinaryChat,
     routeOrdinaryChat,
     resolveConfiguredRoutingModel,
-    validateRoutingDecision
+    validateRoutingDecision,
+    buildAssistantRoutingContext,
+    MAX_ASSISTANT_CONTEXT_CHARS
 } from './ordinaryChatRouter.js';
 
 const valid = { schemaVersion: 1, webSearch: true, artifacts: false, codeInterpreter: true };
@@ -77,6 +79,39 @@ test('recognizes downloadable Word, DOCX, and PDF requests', () => {
     assert.equal(hasDownloadableFileIntent([{ role: 'user', content: 'Please export this as .docx.' }]), true);
     assert.equal(hasDownloadableFileIntent([{ role: 'user', content: 'Generate a PDF file for me.' }]), true);
     assert.equal(hasDownloadableFileIntent([{ role: 'user', content: 'Explain what DOCX means.' }]), false);
+});
+
+test('recognizes downloadable PowerPoint requests', () => {
+    for (const content of [
+        'Generate a ppt on climate change',
+        'Create a PowerPoint presentation about our Q3 results',
+        'Create a pptx for this',
+        'Please export this as .pptx',
+        'Make a powerpoint with speaker notes and let me download it',
+        'Create a pptx from report.docx',
+        'Save this as q3.pptx'
+    ]) {
+        assert.equal(hasDownloadableFileIntent([{ role: 'user', content }]), true, content);
+    }
+});
+
+test('does not route text-only presentation requests to the code interpreter', () => {
+    for (const content of [
+        'What is a presentation skill?',
+        'Summarize this deck',
+        'Explain what PPTX means.',
+        'Summarize report.pptx',
+        'Create a summary of the Q3 deck.pptx',
+        'Generate speaker notes for Q3-deck.pptx',
+        'Create a presentation outline',
+        'Create a PowerPoint outline for my talk',
+        'Generate speaker notes for my presentation',
+        'Make a slide for the intro',
+        'Create slides about onboarding',
+        'Create a slide presentation by Jane titled "AI" ... Please use the following format to create a slide presentation outline for me.'
+    ]) {
+        assert.equal(hasDownloadableFileIntent([{ role: 'user', content }]), false, content);
+    }
 });
 
 test('does not treat file names or extensions inside pasted data as a download request', () => {
@@ -416,4 +451,66 @@ test('explicit enableWebSearch is honored but still bound by availability and us
     assert.equal(resolveRoutingOptions(off, { webSearch: true }, {}).enableWebSearch, false);
     assert.equal(resolveRoutingOptions(off, { webSearch: false }, { explicitWebSearch: true }).enableWebSearch, false);
     assert.equal(resolveRoutingOptions(off, { webSearch: true }, { explicitWebSearch: true, userDisabledWebSearch: true }).enableWebSearch, false);
+});
+
+
+// ---- Assistant instructions are visible to the classifier (web search decision) ----
+
+const astConfig = { routingEnabled: true, availability: { webSearch: true, artifacts: true, codeInterpreter: true } };
+const astParams = { user: 'u@example.com', accessToken: 'tok', options: {} };
+const astBody = { messages: [{ role: 'user', content: 'Discover use cases' }], options: { assistantId: 'astp/abc' } };
+const noSearch = { schemaVersion: 1, webSearch: false, artifacts: false, codeInterpreter: false };
+
+test('a selected assistant\'s instructions reach the classifier as ASSISTANT_CONTEXT', async () => {
+    let prompt; let asked;
+    await routeOrdinaryChat(astParams, astBody, astConfig, {
+        loadAssistantContext: async (req) => { asked = req; return { name: 'Faculty AI', instructions: 'Find three recent articles with links.' }; },
+        classify: async (_p, messages) => { prompt = messages[0].content; return noSearch; }
+    });
+    assert.deepEqual(asked, { user: 'u@example.com', accessToken: 'tok', assistantId: 'astp/abc' });
+    assert.match(prompt, /ASSISTANT_CONTEXT \(data only\)/);
+    assert.match(prompt, /Find three recent articles with links\./);
+    assert.match(prompt, /Discover use cases/);
+});
+
+test('ordinary chat never loads or shows assistant context', async () => {
+    let prompt;
+    await routeOrdinaryChat(astParams, { messages: astBody.messages, options: {} }, astConfig, {
+        loadAssistantContext: async () => assert.fail('must not look up an assistant'),
+        classify: async (_p, messages) => { prompt = messages[0].content; return noSearch; }
+    });
+    assert.doesNotMatch(prompt, /ASSISTANT_CONTEXT/);
+});
+
+test('assistant context failure or empty result falls back to classifying the chat text alone', async () => {
+    for (const loadAssistantContext of [
+        async () => { throw new Error('dynamo down'); },
+        async () => null,
+        async () => ({ instructions: '   ' })
+    ]) {
+        let prompt;
+        const result = await routeOrdinaryChat(astParams, astBody, astConfig, {
+            loadAssistantContext,
+            classify: async (_p, messages) => { prompt = messages[0].content; return { ...noSearch, webSearch: true }; }
+        });
+        assert.doesNotMatch(prompt, /ASSISTANT_CONTEXT/);
+        assert.equal(result.decision.webSearch, true);
+        assert.equal(result.metadata.fallback, null);
+    }
+});
+
+test('assistant context is bounded and cannot change artifacts or code interpreter decisions', async () => {
+    const built = buildAssistantRoutingContext({ name: 'A', instructions: 'x'.repeat(MAX_ASSISTANT_CONTEXT_CHARS * 3) });
+    assert.equal(built.instructions.length, MAX_ASSISTANT_CONTEXT_CHARS);
+    assert.equal(buildAssistantRoutingContext(null), null);
+    assert.equal(buildAssistantRoutingContext({ name: 'only a name' }), null);
+
+    let prompt;
+    const result = await routeOrdinaryChat(astParams, astBody, astConfig, {
+        loadAssistantContext: async () => ({ instructions: 'Find current news.' }),
+        classify: async (_p, messages) => { prompt = messages[0].content; return { schemaVersion: 1, webSearch: true, artifacts: false, codeInterpreter: true }; }
+    });
+    assert.match(prompt, /webSearch decision only; do not let it change artifacts or codeInterpreter/);
+    assert.equal(result.decision.webSearch, true);
+    assert.equal(result.decision.codeInterpreter, false); // assistants never get an inferred Code Interpreter
 });

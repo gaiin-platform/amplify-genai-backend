@@ -232,7 +232,9 @@ Remember to format your response exactly as specified, with only a JSON array of
             messages=[
                 {"role": "system", "content": system_message},
                 {"role": "user", "content": user_message},
-            ]
+            ],
+            # Failure here only skips filtering, so don't page as a critical error.
+            metadata={"best_effort": True},
         )
 
         try:

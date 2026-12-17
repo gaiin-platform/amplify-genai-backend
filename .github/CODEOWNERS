@@ -1,0 +1,4 @@
+# Every change needs an approval from the admins team before it can merge into dev.
+# Enforced by the "dev" ruleset (Require review from Code Owners). Members of the admins team
+# can merge their own pull requests through the ruleset's bypass.
+* @gaiin-platform/amplify-genai-admins

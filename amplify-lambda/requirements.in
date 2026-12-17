@@ -1,8 +1,8 @@
+git+https://github.com/gaiin-platform/pycommon.git@v0.1.2
 boto3
 botocore
 chardet
 cryptography
-python-jose
 jsonschema
 Pillow>=11.3.0
 pydantic>=2.11.9
@@ -13,13 +13,6 @@ openpyxl
 beautifulsoup4>=4.13.4
 pypdfium2
 python-pptx
-nltk==3.9.2
+nltk==3.10.4
 python-docx
 tiktoken>=0.12.0
-psycopg2-binary
-pymysql
-pyodbc
-duckdb
-snowflake-connector-python
-google-cloud-bigquery
-cx_Oracle

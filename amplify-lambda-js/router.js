@@ -793,10 +793,22 @@ const routeRequestCore = async (params, returnResponse, responseStream) => {
 
                 // ❌ DON'T RE-THROW - Handle error gracefully to prevent Lambda hang
                 // Return error response instead of throwing
-                return returnResponse(responseStream, {
-                    statusCode: 500,
-                    body: { error: error.message || "Internal server error" }
-                });
+                const statusCode = error.statusCode || 500;
+                const errorResponse = {
+                    statusCode,
+                    // `status` is only added for client errors (e.g. an inaccessible assistant) so API
+                    // callers can tell them apart from server failures; other errors keep their shape.
+                    body: error.statusCode
+                        ? { error: error.message, status: statusCode }
+                        : { error: error.message || "Internal server error" }
+                };
+                if (options?.api_accessed) {
+                    // The `finally` block below ends the stream. Without awaiting, the error body is
+                    // written after that and is lost ("write after end"), so API callers
+                    // (/chat, /v1/chat/completions) receive an empty stream instead of the error.
+                    return await returnResponse(responseStream, errorResponse);
+                }
+                return returnResponse(responseStream, errorResponse);
             } finally {
                 // Simple request completion logging
                 const processingTime = Date.now() - requestStartTime;

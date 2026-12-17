@@ -152,5 +152,9 @@ npm run dev
 
 3. Open [http://localhost:3000](http://localhost:3000) in your browser to view the application.
 
+## Contributing and Support
 
-
+- **Questions and ideas:** use the [org Discussions](https://github.com/orgs/gaiin-platform/discussions) (see [where to post what](https://github.com/orgs/gaiin-platform/discussions/41)).
+- **Bugs and concrete requests for the backend:** open an [issue](https://github.com/gaiin-platform/amplify-genai-backend/issues) in this repository.
+- **Contributing code:** read the [contributing guide](https://github.com/gaiin-platform/.github/blob/main/CONTRIBUTING.md). Pull requests target `dev`.
+- **Security vulnerabilities:** do not post publicly; see the [security policy](https://github.com/gaiin-platform/.github/blob/main/SECURITY.md).

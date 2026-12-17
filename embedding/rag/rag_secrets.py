@@ -1,10 +1,20 @@
+import copy
 import json
 import os
+import time
 from pycommon.api.secrets import store_secret_parameter, get_secret_parameter, delete_secret_parameter
 from pycommon.encoders import SmartDecimalEncoder
 
 from pycommon.logger import getLogger
 logger = getLogger("embedding_rag_secrets")
+
+# Every chunk file of a document reads the same secret, and a large document has hundreds of them, all arriving within
+# minutes. Parameter Store has a low shared request rate, so a warm Lambda container keeps what it read for a few minutes
+# instead of asking again. Short, because a reprocess stores a new secret under the same name.
+SECRET_CACHE_SECONDS = 300
+SECRET_CACHE_MAX_ENTRIES = 256
+_secret_cache = {}   # ds_key -> (monotonic time read, user_details)
+
 
 def get_parameter_name(ds_key):
     """
@@ -66,6 +76,10 @@ def get_rag_secrets_for_document(ds_key):
     Raises:
         Exception: If retrieving secrets fails, terminates Lambda execution
     """
+    cached = _secret_cache.get(ds_key)
+    if cached and time.monotonic() - cached[0] < SECRET_CACHE_SECONDS:
+        return {"success": True, "data": copy.deepcopy(cached[1])}   # a copy: callers add usage to it while they work
+
     try:
         parameter_name = get_parameter_name(ds_key)
         
@@ -85,6 +99,9 @@ def get_rag_secrets_for_document(ds_key):
                 raise Exception(error_msg)
 
             logger.debug(f"Successfully retrieved RAG secrets for document: {ds_key}")
+            if len(_secret_cache) >= SECRET_CACHE_MAX_ENTRIES:
+                _secret_cache.clear()
+            _secret_cache[ds_key] = (time.monotonic(), copy.deepcopy(user_details))
             return {"success": True, "data": user_details}
         else:
             error_msg = f"No RAG secrets found for document: {ds_key} - document processing cannot continue without credentials"
@@ -116,6 +133,7 @@ def delete_rag_secrets_for_document(ds_key):
     """
     try:
         parameter_name = get_parameter_name(ds_key)
+        _secret_cache.pop(ds_key, None)
         
         logger.debug(f"Deleting RAG secrets for document: {ds_key} from parameter: {parameter_name}")
         

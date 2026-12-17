@@ -1,12 +1,16 @@
 import base64
 import json
-import os
-import uuid
-import boto3
 import requests
 from typing import Dict, List, Optional
+from urllib.parse import quote
 from integrations.oauth import get_ms_graph_session
-from integrations.o365.html_utils import html_to_plain_text
+from integrations.o365.html_utils import html_to_plain_text, markdown_to_html
+from integrations.o365.attachment_staging import (
+    stage_attachment_in_s3,
+    staged_attachment_note,
+)
+from integrations.o365.graph_path import encode_path_id
+from integrations.o365 import odata_filters
 
 from pycommon.logger import getLogger
 
@@ -120,12 +124,14 @@ def list_shared_mailbox_messages(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/users/{mailbox_email}/mailFolders/{folder_id}/messages"
+        url = f"{GRAPH_ENDPOINT}/users/{mailbox_email}/mailFolders/{encode_path_id(folder_id)}/messages"
 
         base_select = "id,subject,from,toRecipients,ccRecipients,receivedDateTime,hasAttachments,importance,isDraft,isRead,conversationId,bodyPreview"
         select_fields = f"{base_select},body" if include_body else base_select
 
         if filter_query:
+            # Rewrite date literals into the format Graph requires (e.g. "-0500" -> "-05:00").
+            filter_query = odata_filters.normalize_filter_query_dates(filter_query, SharedInboxError)
             params = {
                 "$filter": filter_query,
                 "$top": top,
@@ -172,7 +178,7 @@ def get_shared_mailbox_message(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/users/{mailbox_email}/messages/{message_id}"
+        url = f"{GRAPH_ENDPOINT}/users/{mailbox_email}/messages/{encode_path_id(message_id)}"
 
         if include_body:
             select_fields = "id,subject,body,from,toRecipients,ccRecipients,bccRecipients,receivedDateTime,hasAttachments,importance,isRead,isDraft,conversationId,bodyPreview"
@@ -210,7 +216,7 @@ def get_shared_mailbox_attachments(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/users/{mailbox_email}/messages/{message_id}/attachments"
+        url = f"{GRAPH_ENDPOINT}/users/{mailbox_email}/messages/{encode_path_id(message_id)}/attachments"
         params = {"$select": "id,name,contentType,size,isInline,lastModifiedDateTime"}
         response = session.get(url, params=params, headers=_IMMUTABLE_ID_HEADER)
         if not response.ok:
@@ -243,14 +249,14 @@ def download_shared_mailbox_attachment(
     """
     Downloads a specific attachment from a message in a shared Exchange mailbox.
 
-    For files under 7MB, returns base64-encoded content directly in the response.
-    For larger files, fetches the bytes server-side (using the Lambda's own Graph
-    session), stages them in S3, and returns a short-lived presigned URL.
-    API Gateway has a 10MB response limit; base64 encoding adds ~33% overhead,
-    so 7MB is the safe threshold for inline delivery.
+    File attachments are never returned inline. The bytes are fetched server-side
+    (using the Lambda's own Graph session), staged in S3, and returned as a
+    short-lived presigned URL (1 hour). This keeps the response far below the
+    Lambda response limit (6MB) regardless of attachment size, and gives every
+    caller one delivery path. Fetch the URL WITHOUT an Authorization header.
 
     Handles three Graph API attachment types:
-    - fileAttachment: Returns base64 contentBytes or a download URL
+    - fileAttachment: Returns a presigned download URL (deliveryMethod "presigned_url")
     - itemAttachment: Returns guidance (embedded Outlook items require special handling)
     - referenceAttachment: Returns the sourceUrl to the cloud-stored file
 
@@ -271,7 +277,7 @@ def download_shared_mailbox_attachment(
         session = get_ms_graph_session(current_user, integration_name, access_token)
 
         metadata_url = (
-            f"{GRAPH_ENDPOINT}/users/{mailbox_email}/messages/{message_id}/attachments/{attachment_id}"
+            f"{GRAPH_ENDPOINT}/users/{mailbox_email}/messages/{encode_path_id(message_id)}/attachments/{encode_path_id(attachment_id)}"
         )
         metadata_response = session.get(metadata_url, headers=_IMMUTABLE_ID_HEADER)
 
@@ -284,10 +290,6 @@ def download_shared_mailbox_attachment(
         attachment_type = attachment_metadata.get("@odata.type")
         file_size = attachment_metadata.get("size", 0)
 
-        # API Gateway has a 10MB response limit; base64 adds ~33% overhead,
-        # so anything over 7MB is returned as a download URL instead.
-        SIZE_LIMIT_BYTES = 7 * 1024 * 1024  # 7MB
-
         if attachment_type == "#microsoft.graph.fileAttachment":
             result = {
                 "id": attachment_metadata.get("id"),
@@ -298,62 +300,39 @@ def download_shared_mailbox_attachment(
                 "lastModifiedDateTime": attachment_metadata.get("lastModifiedDateTime"),
             }
 
-            if file_size <= SIZE_LIMIT_BYTES:
-                # Small file — fetch raw bytes and return as base64
-                content_url = (
-                    f"{GRAPH_ENDPOINT}/users/{mailbox_email}/messages/{message_id}"
-                    f"/attachments/{attachment_id}/$value"
-                )
-                content_response = session.get(content_url, headers=_IMMUTABLE_ID_HEADER)
+            # Fetch the bytes server-side (the Lambda holds the Graph session; callers
+            # only have an Amplify API key) and always deliver them via S3.
+            content_url = (
+                f"{GRAPH_ENDPOINT}/users/{mailbox_email}/messages/{encode_path_id(message_id)}"
+                f"/attachments/{encode_path_id(attachment_id)}/$value"
+            )
+            content_response = session.get(content_url, headers=_IMMUTABLE_ID_HEADER)
 
-                if content_response.ok:
-                    result["contentBytes"] = base64.b64encode(content_response.content).decode("utf-8")
-                    result["deliveryMethod"] = "direct_content"
-                else:
-                    # Fallback: contentBytes is included in the metadata response for small attachments
-                    result["contentBytes"] = attachment_metadata.get("contentBytes")
-                    result["deliveryMethod"] = "metadata_content"
+            if content_response.ok:
+                content_bytes = content_response.content
             else:
-                # Large file — fetch bytes server-side (Lambda has the Graph session),
-                # stage in S3, and return a short-lived presigned URL.
-                # Returning a raw Graph URL would require the caller to hold a Graph
-                # OAuth token, which they do not — they only have an Amplify API key.
-                content_url = (
-                    f"{GRAPH_ENDPOINT}/users/{mailbox_email}/messages/{message_id}"
-                    f"/attachments/{attachment_id}/$value"
-                )
-                content_response = session.get(content_url, headers=_IMMUTABLE_ID_HEADER)
-                if not content_response.ok:
+                # Fallback: Graph embeds contentBytes in the metadata response for
+                # small attachments. If that is not available either, surface the error.
+                content_bytes = None
+                embedded = attachment_metadata.get("contentBytes")
+                if embedded is not None:
+                    try:
+                        content_bytes = base64.b64decode(embedded)
+                    except (ValueError, TypeError):
+                        content_bytes = None
+                if content_bytes is None:
                     _handle_graph_error(content_response)
 
-                bucket_name = os.environ["S3_CONSOLIDATION_BUCKET_NAME"]
-                safe_filename = attachment_metadata.get("name", "attachment")
-                s3_key = f"sharedMailboxAttachments/{current_user}/{uuid.uuid4().hex}/{safe_filename}"
-
-                s3_client = boto3.client("s3")
-                s3_client.put_object(
-                    Bucket=bucket_name,
-                    Key=s3_key,
-                    Body=content_response.content,
-                    ContentType=attachment_metadata.get("contentType", "application/octet-stream"),
-                )
-
-                # Presigned URLs embed auth in the query string — 1-hour TTL is
-                # enough for any downstream processing pipeline.
-                presigned_url = s3_client.generate_presigned_url(
-                    "get_object",
-                    Params={"Bucket": bucket_name, "Key": s3_key},
-                    ExpiresIn=3600,
-                )
-
-                result["downloadUrl"] = presigned_url
-                result["deliveryMethod"] = "presigned_url"
-                result["note"] = (
-                    f"File too large ({file_size:,} bytes) for direct API response. "
-                    f"Fetch downloadUrl directly — do NOT add an Authorization header. "
-                    f"S3 presigned URLs embed credentials in the query string; attaching "
-                    f"a second auth mechanism will cause S3 to reject the request."
-                )
+            actual_size = len(content_bytes)
+            result["size"] = actual_size
+            result["downloadUrl"] = stage_attachment_in_s3(
+                current_user,
+                attachment_metadata.get("name") or "attachment",
+                attachment_metadata.get("contentType"),
+                content_bytes,
+            )
+            result["deliveryMethod"] = "presigned_url"
+            result["note"] = staged_attachment_note(actual_size)
 
             return result
 
@@ -388,6 +367,20 @@ def download_shared_mailbox_attachment(
         raise SharedInboxError(f"Network error downloading shared mailbox attachment: {str(e)}")
 
 
+def _quote_search_phrase(search_query: str) -> str:
+    """Wrap a search string as a single quoted $search phrase.
+
+    A pair of quotes the caller already put around the whole query is removed first
+    (otherwise the result is ""text""), and any remaining double quote or backslash is
+    escaped so it cannot end the phrase early.
+    """
+    text = (search_query or "").strip()
+    if len(text) >= 2 and text.startswith('"') and text.endswith('"'):
+        text = text[1:-1]
+    text = text.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{text}"'
+
+
 def search_shared_mailbox_messages(
     current_user: str,
     mailbox_email: str,
@@ -418,7 +411,7 @@ def search_shared_mailbox_messages(
         select_fields = f"{base_select},body" if include_body else base_select
 
         params = {
-            "$search": f'"{search_query}"',
+            "$search": _quote_search_phrase(search_query),
             "$top": top,
             "$select": select_fields,
         }
@@ -486,7 +479,7 @@ def list_shared_mailbox_folders(
 
         def _recurse_children(folder_id: str, result: List[Dict]) -> None:
             """Recursively fetch and append all child folders for a given folder ID."""
-            child_url = f"{GRAPH_ENDPOINT}/users/{mailbox_email}/mailFolders/{folder_id}/childFolders"
+            child_url = f"{GRAPH_ENDPOINT}/users/{mailbox_email}/mailFolders/{encode_path_id(folder_id)}/childFolders"
             children = _fetch_folders(child_url)
             for child in children:
                 result.append(_extract_folder(child))
@@ -580,6 +573,135 @@ def create_shared_mailbox_draft(
         raise SharedInboxError(f"Network error creating shared mailbox draft: {str(e)}")
 
 
+def update_shared_mailbox_draft(
+    current_user: str,
+    mailbox_email: str,
+    draft_id: str,
+    subject: Optional[str] = None,
+    body: Optional[str] = None,
+    content_type: str = "html",
+    to_recipients: Optional[List[str]] = None,
+    cc_recipients: Optional[List[str]] = None,
+    bcc_recipients: Optional[List[str]] = None,
+    importance: Optional[str] = None,
+    access_token: str = None,
+) -> Dict:
+    """
+    Edits an existing draft in a shared Exchange mailbox. Only the fields that are
+    supplied are changed; a field left as None is not touched, and an empty recipient
+    list clears that recipient field.
+
+    Patching the body replaces the whole body. For a reply draft this includes the
+    quoted original message, so include the quote in the new body to keep it.
+
+    Args:
+        current_user: Amplify user identifier
+        mailbox_email: Email address of the shared mailbox (e.g. support@example.com)
+        draft_id: Graph API message ID of the draft to edit
+        subject: New subject
+        body: New body content (markdown is converted to HTML when content_type is 'html')
+        content_type: Content type of body ('text' or 'html')
+        to_recipients: New list of primary recipient email addresses ([] clears)
+        cc_recipients: New list of CC recipient email addresses ([] clears)
+        bcc_recipients: New list of BCC recipient email addresses ([] clears)
+        importance: New importance level ('low', 'normal', 'high')
+        access_token: Amplify API access token
+
+    Returns:
+        Dict with message_id, subject, isDraft and updated_fields
+
+    Raises:
+        SharedMessageNotFoundError: If the draft does not exist
+        SharedInboxError: If nothing to change was supplied, the input is invalid, the
+            message is not a draft, or the update fails
+    """
+    if not isinstance(mailbox_email, str) or "@" not in mailbox_email:
+        raise SharedInboxError("mailbox_email is required")
+    if not isinstance(draft_id, str) or not draft_id.strip():
+        raise SharedInboxError("draft_id is required")
+    mailbox_email = mailbox_email.strip()
+    draft_id = draft_id.strip()
+
+    payload: Dict = {}
+    updated_fields: List[str] = []
+
+    if subject is not None:
+        payload["subject"] = subject
+        updated_fields.append("subject")
+
+    if body is not None:
+        use_html = (content_type or "html").lower() == "html"
+        if use_html and body and not body.lstrip().startswith("<"):
+            body = markdown_to_html(body)
+        payload["body"] = {"contentType": "HTML" if use_html else "Text", "content": body}
+        updated_fields.append("body")
+
+    for field_name, graph_name, addresses in (
+        ("to_recipients", "toRecipients", to_recipients),
+        ("cc_recipients", "ccRecipients", cc_recipients),
+        ("bcc_recipients", "bccRecipients", bcc_recipients),
+    ):
+        if addresses is None:
+            continue
+        if not isinstance(addresses, list):
+            raise SharedInboxError(f"{field_name} must be a list of email addresses")
+        for addr in addresses:
+            if not isinstance(addr, str) or "@" not in addr:
+                raise SharedInboxError(f"Invalid email address format: {addr}")
+        payload[graph_name] = [{"emailAddress": {"address": addr}} for addr in addresses]
+        updated_fields.append(field_name)
+
+    if importance is not None:
+        normalized_importance = str(importance).strip().lower()
+        if normalized_importance not in ["low", "normal", "high"]:
+            raise SharedInboxError("Invalid importance level")
+        payload["importance"] = normalized_importance
+        updated_fields.append("importance")
+
+    if not payload:
+        raise SharedInboxError(
+            "No changes supplied: provide at least one of subject, body, "
+            "to_recipients, cc_recipients, bcc_recipients or importance"
+        )
+
+    try:
+        session = get_ms_graph_session(current_user, integration_name, access_token)
+        url = (
+            f"{GRAPH_ENDPOINT}/users/{quote(mailbox_email, safe='@')}"
+            f"/messages/{quote(draft_id, safe='')}"
+        )
+
+        # Only drafts can be edited; check before patching. Both calls send the
+        # immutable-id header because the draft id we hand out is an immutable id.
+        check = session.get(
+            url, params={"$select": "id,isDraft,subject"}, headers=_IMMUTABLE_ID_HEADER
+        )
+        if not check.ok:
+            _handle_graph_error(check)
+        existing = check.json()
+        if existing.get("isDraft") is not True:
+            raise SharedInboxError("This message is not a draft; only drafts can be edited")
+
+        response = session.patch(url, json=payload, headers=_IMMUTABLE_ID_HEADER)
+        if not response.ok:
+            _handle_graph_error(response)
+
+        try:
+            updated = response.json() or {}
+        except ValueError:
+            updated = {}
+
+        return {
+            "message_id": updated.get("id") or existing.get("id") or draft_id,
+            "subject": updated.get("subject", payload.get("subject", existing.get("subject"))),
+            "isDraft": True,
+            "updated_fields": updated_fields,
+        }
+
+    except requests.RequestException as e:
+        raise SharedInboxError(f"Network error updating shared mailbox draft: {str(e)}")
+
+
 def delete_shared_mailbox_draft(
     current_user: str,
     mailbox_email: str,
@@ -604,7 +726,7 @@ def delete_shared_mailbox_draft(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/users/{mailbox_email}/messages/{message_id}"
+        url = f"{GRAPH_ENDPOINT}/users/{mailbox_email}/messages/{encode_path_id(message_id)}"
         response = session.delete(url)
 
         if response.status_code == 204:
@@ -643,7 +765,7 @@ def move_shared_mailbox_message(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/users/{mailbox_email}/messages/{message_id}/move"
+        url = f"{GRAPH_ENDPOINT}/users/{mailbox_email}/messages/{encode_path_id(message_id)}/move"
         payload = {"destinationId": destination_folder_id}
         response = session.post(url, json=payload, headers=_IMMUTABLE_ID_HEADER)
         if not response.ok:
@@ -686,7 +808,7 @@ def add_shared_mailbox_draft_attachment(
     """
     try:
         session = get_ms_graph_session(current_user, integration_name, access_token)
-        url = f"{GRAPH_ENDPOINT}/users/{mailbox_email}/messages/{message_id}/attachments"
+        url = f"{GRAPH_ENDPOINT}/users/{mailbox_email}/messages/{encode_path_id(message_id)}/attachments"
         payload = {
             "@odata.type": "#microsoft.graph.fileAttachment",
             "name": name,
