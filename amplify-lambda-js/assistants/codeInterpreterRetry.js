@@ -18,24 +18,28 @@ export function truncateErrorForModel(message) {
     return text.length > MAX_ERROR_CHARS ? "..." + text.slice(-MAX_ERROR_CHARS) : text;
 }
 
+// Returns { code, args, error }. `args` is the parsed tool arguments (code plus the optional
+// description) so callers can record what ran; it is {} whenever the call was unusable.
 export function parseToolCode(toolCall) {
     const raw = toolCall?.function?.arguments;
-    if (!raw) return { code: "", error: "The execute_code call had no arguments." };
-    let args;
+    if (!raw) return { code: "", args: {}, error: "The execute_code call had no arguments." };
+    let parsed;
     try {
-        args = typeof raw === "string" ? JSON.parse(raw) : raw;
+        parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
     } catch (e) {
         return {
             code: "",
+            args: {},
             error:
                 "The execute_code arguments were not valid JSON, most likely because the response was cut off " +
                 "before the code finished. Write shorter, more compact code (fewer helper functions, less " +
                 "repetition) and call execute_code again."
         };
     }
-    const code = typeof args?.code === "string" ? args.code : "";
-    if (!code.trim()) return { code: "", error: "The execute_code call contained no code." };
-    return { code, error: null };
+    const args = parsed && typeof parsed === "object" ? parsed : {};
+    const code = typeof args.code === "string" ? args.code : "";
+    if (!code.trim()) return { code: "", args, error: "The execute_code call contained no code." };
+    return { code, args, error: null };
 }
 
 // Assistant tool call + tool result turn pair carrying an error back to the model.
