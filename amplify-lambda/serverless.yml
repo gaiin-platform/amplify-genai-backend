@@ -67,16 +67,22 @@ custom:
     createRoute53Record: ${strToBool(${param:domainWrites, 'true'})}
     autoDomain: ${strToBool(${param:domainWrites, 'true'})}
     autoDomainWaitFor: 60
+    # The dev API domain is a Regional custom domain (the plugin default would be EDGE). This only
+    # matters when the domain is created; an existing domain is looked up by name.
+    endpointType: REGIONAL
     # TLS: see custom.domainTls below. Both values come out empty when domainWrites=false, which
     # tells the plugin they are not configured, so it leaves the live domain's policy alone.
     securityPolicy: ${self:custom.domainTls.${param:domainWrites, 'true'}.securityPolicy}
     endpointAccessMode: ${self:custom.domainTls.${param:domainWrites, 'true'}.endpointAccessMode}
 
   # TLS settings for the API custom domain, picked by the same domainWrites parameter as above.
-  # The domain is edge-optimized (the plugin default endpointType). SecurityPolicy_TLS12_PFS_2025_EDGE
-  # accepts TLS 1.3 and TLS 1.2 with forward-secrecy ciphers only. Enhanced (SecurityPolicy_*)
-  # policies require endpointAccessMode; keep BASIC and move to STRICT only after reviewing access
-  # logs (STRICT -> BASIC causes ~15 min of downtime). Needs serverless-domain-manager >= 10.5.0.
+  # The domain is a Regional custom domain. SecurityPolicy_TLS13_1_2_PFS_PQ_2025_09 accepts TLS 1.3
+  # and TLS 1.2 with forward-secrecy ciphers only, and offers post-quantum hybrid key exchange to
+  # clients that support it. The policy name must match the domain's endpoint type: for an
+  # edge-optimized domain use SecurityPolicy_TLS12_PFS_2025_EDGE (no post-quantum policy exists
+  # for edge). Enhanced (SecurityPolicy_*) policies require endpointAccessMode; keep BASIC and
+  # move to STRICT only after reviewing access logs (STRICT -> BASIC causes ~15 min of downtime).
+  # Needs serverless-domain-manager >= 10.5.0.
   #
   # Why the empty values: the plugin's after-deploy hook (which still runs in the pipeline) compares
   # these two settings with the live domain and sends UpdateDomainName when they differ, whatever
@@ -84,7 +90,7 @@ custom:
   # A manual deploy or `sls create_domain` (domainWrites defaults to true) applies them.
   domainTls:
     'true':
-      securityPolicy: SecurityPolicy_TLS12_PFS_2025_EDGE
+      securityPolicy: SecurityPolicy_TLS13_1_2_PFS_PQ_2025_09
       endpointAccessMode: BASIC
     'false':
       securityPolicy: ''
