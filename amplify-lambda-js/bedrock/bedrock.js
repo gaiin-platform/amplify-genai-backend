@@ -15,7 +15,7 @@ import { addCachePoints, isCachePointRejection } from "./promptCache.js";
 import { shouldRetryBedrockStream, BEDROCK_RETRY_DELAY_MS, MAX_BEDROCK_STREAM_RETRIES } from "./transientErrors.js";
 import { clampToolSchemaLimits } from "./toolSchema.js";
 import { sanitizeOutputConfig } from "./outputConfig.js";
-import { disabledReasoningFields } from "./reasoningConfig.js";
+import { disabledReasoningFields, shouldSendTemperature } from "./reasoningConfig.js";
 
 // Re-exported for callers/tests that import it from here.
 export { combineMessages };
@@ -105,10 +105,10 @@ export const chatBedrock = async (chatBody, writable, abortSignal = chatBody.abo
         // https://docs.claude.com/en/docs/build-with-claude/extended-thinking#important-considerations-when-using-extended-thinking
         const temperature = isReasoningEnabled ? 1.0 : options.temperature;
 
-        const isOpenAIGpt56 = /^((us|global)\.)?openai\.gpt-(5\.6|6(\.\d+)?)-/i.test(currentModel.id);
         const inferenceConfigs = {
-            // GPT-5.6 rejects temperature entirely; other Bedrock models retain it.
-            ...(isOpenAIGpt56 ? {} : { "temperature": temperature }),
+            // GPT-5.6/6 reject temperature entirely and Claude 5+ reject anything but 1.0 (only sent when reasoning
+            // is on); other Bedrock models retain it. See shouldSendTemperature in reasoningConfig.js.
+            ...(shouldSendTemperature(currentModel.id, isReasoningEnabled) ? { "temperature": temperature } : {}),
             "maxTokens": maxTokens > maxModelTokens ? maxModelTokens : maxTokens,
         };
 
@@ -168,8 +168,9 @@ export const chatBedrock = async (chatBody, writable, abortSignal = chatBody.abo
                 logger.info(`Extended thinking enabled with temperature=1.0, budget_tokens=${budget_tokens}, maxTokens=${maxTokens}`);
             }
         } else if (currentModel.supportsReasoning && disableReasoning && !hasTools) {
-            // The "off" value is model-specific (GPT-5.6/6: effort "none"; Sonnet 5+: "between_tools",
-            // because Bedrock rejects "disabled" for it; others: "disabled"). See reasoningConfig.js.
+            // The "off" value is model-specific (GPT-5.6/6/6.1: effort "none"; GPT-6.2+: effort "low"; Sonnet 5+:
+            // "between_tools"; Opus 5+: output_config effort "low"; others, incl. Haiku 5.5: "disabled").
+            // Bedrock rejects the wrong one. See reasoningConfig.js.
             logger.info(`Extended thinking disabled by user (disableReasoning=true)`);
             input.additionalModelRequestFields = disabledReasoningFields(currentModel.id);
         }
