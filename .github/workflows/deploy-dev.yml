@@ -74,7 +74,7 @@ jobs:
       services: ${{ steps.pick.outputs.services }}
       manual: ${{ steps.pick.outputs.manual }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0   # full history, the diff needs older commits
 
@@ -225,11 +225,11 @@ jobs:
       SERVICE: ${{ matrix.service }}
       MANUAL_SERVICES: ${{ needs.detect.outputs.manual }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0   # the summary lists commits since the stack was last updated
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -239,7 +239,7 @@ jobs:
 
       # Services with `dockerizePip: non-linux` install Python packages directly on
       # the runner, so the matching Python versions must be present.
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: |
             3.11
@@ -284,7 +284,7 @@ jobs:
           fi
 
       - name: Configure AWS credentials (OIDC)
-        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: ${{ vars.AWS_IAM_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}
@@ -562,7 +562,7 @@ jobs:
           exit 1
 
       # Uploaded even when the analysis failed, so the summary can show the reason.
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() && github.event_name != 'pull_request' }}
         with:
           name: plan-${{ matrix.service }}
@@ -586,11 +586,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           sparse-checkout: .github/scripts
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         continue-on-error: true   # no artifacts exist when the first plan job failed
         with:
           pattern: plan-*
