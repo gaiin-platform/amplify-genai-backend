@@ -1,6 +1,14 @@
 # Dependabot: opens PRs into dev for vulnerable/outdated dependencies.
-# Those PRs run the same required checks (trivy-fs) as any other PR.
+# Those PRs run the same checks (trivy-fs) as any other PR.
 # Security updates are separate (repo Settings > Code security) and ignore the PR limit.
+# Dependabot reads this file from the default branch (main), so changes must land there.
+#
+# Major versions are chosen on purpose and updated by hand. Notable ones:
+#   serverless-offline 14         needs serverless ^4 (this repo is on osls 3.x)
+#   serverless-domain-manager 11  needs Node >= 22 on every deploy host
+#   aws-jwt-verify 5              is in the amplify-lambda-js auth path
+#   pymupdf 2.x                   wheels are manylinux_2_28 only (data-disclosure builds on python3.11)
+#   croniter 7                    changes cron semantics used by scheduled tasks
 version: 2
 updates:
   - package-ecosystem: pip
@@ -27,9 +35,14 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    # Wait a week after a release before proposing it (version updates only).
+    cooldown:
+      default-days: 7
     # Major bumps of pins that boto3/botocore or google-auth cap below the next
     # major make pip fail to resolve. Update these by hand with their parent.
     ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
       - dependency-name: python-dateutil   # botocore: <3
         update-types: ["version-update:semver-major"]
       - dependency-name: jmespath          # boto3/botocore: <2
@@ -56,12 +69,22 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    cooldown:
+      default-days: 7
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
     groups:
       npm-minor-patch:
         update-types: [minor, patch]
 
+  # Workflows use floating tags (@v4), so only major bumps are ever proposed.
+  # One grouped PR per month instead of one PR per action.
   - package-ecosystem: github-actions
     directory: /
     target-branch: dev
     schedule:
-      interval: weekly
+      interval: monthly
+    groups:
+      github-actions:
+        patterns: ["*"]
