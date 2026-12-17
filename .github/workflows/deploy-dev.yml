@@ -239,7 +239,7 @@ jobs:
 
       # Services with `dockerizePip: non-linux` install Python packages directly on
       # the runner, so the matching Python versions must be present.
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: |
             3.11
