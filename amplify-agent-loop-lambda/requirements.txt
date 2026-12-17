@@ -9,4 +9,4 @@ boto3==1.43.100
 python-dotenv>=1.1.0
 pyyaml
 croniter==6.0.0
-rpds-py>=0.18.0
+rpds-py>=0.30.0
