@@ -30,6 +30,20 @@ def can_delete(user, data):
     return True
 
 
+# Ownership for the sharing routes is checked in the handlers, against the caller's
+# own artifact entries — these only gate the operation itself.
+def can_share_access(user, data):
+    return True
+
+
+def can_revoke_access(user, data):
+    return True
+
+
+def can_remove_shared(user, data):
+    return True
+
+
 """
 Every service must define the permissions for each operation
 here. The permissions are defined as a dictionary of
@@ -45,4 +59,18 @@ permissions_by_state_type = {
     "/artifacts/save": {"save": can_save},
     "/artifacts/rename": {"rename": can_rename},
     "/artifacts/share": {"share": can_share},
+    "/artifacts/share_access": {"share_access": can_share_access},
+    "/artifacts/access": {"read": can_read},
+    "/artifacts/revoke_access": {"revoke_access": can_revoke_access},
+    "/artifacts/remove_shared": {"remove_shared": can_remove_shared},
+    # Docs: ownership is enforced in the data layer, where every key is built from the
+    # authenticated user (service/docs_store.py, owner_pk), so these only gate the operation.
+    "/artifacts/docs/create": {"create": can_save},
+    "/artifacts/docs/save_version": {"save_version": can_save},
+    "/artifacts/docs/list": {"read": can_read},
+    "/artifacts/docs/for_source": {"read": can_read},
+    "/artifacts/docs/get": {"read": can_read},
+    "/artifacts/docs/versions": {"read": can_read},
+    "/artifacts/docs/rename": {"rename": can_rename},
+    "/artifacts/docs/delete": {"delete": can_delete},
 }
