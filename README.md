@@ -1,8 +1,10 @@
 # amplify-genai-backend
 
-> ## :new: v0.9.5 (New UI release)
+> ## :new: v0.9.5.1 (maintenance release)
 >
-> Version 0.9.5 supports the Amplify New UI. **Deploy the backend before the frontend.** Before upgrading, read [RELEASE_NOTES_NEW_UI.md](./RELEASE_NOTES_NEW_UI.md). It covers the switch to `osls` (run `npm install` at the repo root and use `npx sls`), the per-stack Parameter Store populators, the new admin settings and feature flags, and the `pycommon` v0.1.2 pin.
+> Version 0.9.5.1 is a bug-fix and quality-of-life release on top of v0.9.5 (New UI). **Deploy the backend before the frontend.** Before upgrading, read [RELEASE_NOTES_v0.9.5.1.md](./RELEASE_NOTES_v0.9.5.1.md). It covers the move of `amplify-lambda`, `amplify-assistants` and `amplify-agent-loop-lambda` to Python 3.12, the breaking change to Outlook attachment downloads (presigned URLs, no `contentBytes`), the routing default, and the post-deploy step that registers the new Outlook actions.
+>
+> Coming from v0.9.4 or earlier? Read [RELEASE_NOTES_NEW_UI.md](./RELEASE_NOTES_NEW_UI.md) (v0.9.5) first. It covers the switch to `osls` (run `npm install` at the repo root and use `npx sls`), the per-stack Parameter Store populators, the new admin settings and feature flags, and the `pycommon` v0.1.2 pin.
 
 > ## :warning: v0.9.0 Breaking Change
 >
