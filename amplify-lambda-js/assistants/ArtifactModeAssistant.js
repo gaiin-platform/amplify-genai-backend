@@ -8,11 +8,11 @@ import {getInternalLLM} from "../llm/InternalLLM.js";
 import {getLogger} from "../common/logging.js";
 import {isKilled} from "../requests/requestState.js";
 import {ARTIFACT_TYPE_RULES} from "./artifactTypeRules.js";
+import {ARTIFACT_COMPLETE_MARKER, ArtifactStreamHandler} from "./artifactStreamHandler.js";
 
 const logger = getLogger("assistants.ArtifactModeAssistant");
 
 
-const ARTIFACT_COMPLETE_MARKER = "~END_A~";
 const MAX_RETRIES = 5;
 const startMarker = '<>';
 const endMarker = '</>';
@@ -79,16 +79,6 @@ Guidelines:
 // Currently using truncatedOutput mode for all artifact generation
 
 
-const containsPotentialMarker = (buffer, marker) => {
-    const markerStartChar = marker[0];
-    //find the first occurence of the marker
-    const markerStartIndex = buffer.indexOf(markerStartChar);
-    if (markerStartIndex === -1) return false; // effective quick check
-    const remainingBuffer = buffer.slice(markerStartIndex);
-
-    return remainingBuffer === marker.slice(0, remainingBuffer.length);
-};
-
 const handleTruncatedMode = async (originalLLM, context, dataSources) => {
     // 🚀 BREAKTHROUGH: Use InternalLLM for massive performance gains in artifact generation
     // ArtifactMode doesn't need RAG/context chunking - just fast LLM responses for marker detection
@@ -114,108 +104,6 @@ const handleTruncatedMode = async (originalLLM, context, dataSources) => {
     let resumeNeedsText = !!continueFrom;
     let claimedDone = 0;
 
-    // Custom stream handler to buffer output and check for completion marker
-    class ArtifactStreamHandler {
-        constructor(originalStream) {
-            this.originalStream = originalStream;
-            this.llmResponse = "";
-            this.buffer = "";
-            this.isComplete = false;
-            this.lastChunkAt = Date.now();
-        }
-
-        transform(chunk) {
-            // Final safeguard against undefined content
-            if (chunk === undefined || chunk === null) {
-                return "data: "+JSON.stringify({d: ""}) + '\n\n';
-            }
-            
-            // Convert to string to handle any remaining edge cases
-            const safeChunk = String(chunk);
-            
-            // Don't send literal "undefined" strings
-            if (safeChunk === "undefined" || safeChunk === "null") {
-                return "data: "+JSON.stringify({d: ""}) + '\n\n';
-            }
-            
-            return "data: "+JSON.stringify({d: safeChunk}) + '\n\n';
-        }
-        
-        write(chunk) {
-            this.lastChunkAt = Date.now();
-            // Stop processing chunks once artifact is complete
-            if (this.isComplete) {
-                return false;
-            }
-
-            // Fix format check - LiteLLM actually sends {"s":0,"d":"content"} not {"d":"content"}
-            if (chunk.startsWith('data: {"s"')) {
-                const jsonString = chunk.slice(6);
-                try {
-                    const parsedData = JSON.parse(jsonString);
-                    const extractedChunk = parsedData.d; // Extract content from {"s":0,"d":"content"}
-
-                    // Don't add undefined to buffer to prevent frontend corruption
-                    if (extractedChunk === undefined || extractedChunk === null) {
-                        return false;
-                    }
-
-                    // Add to our buffer
-                    this.buffer += extractedChunk;
-                    this.llmResponse += extractedChunk;
-
-                    if (containsPotentialMarker(this.buffer, ARTIFACT_COMPLETE_MARKER)) {
-                        // Check if we have the completion marker
-                        if (this.buffer.includes(ARTIFACT_COMPLETE_MARKER)) {
-                            logger.info("✅ ARTIFACT_COMPLETE_MARKER found! Artifact generation complete.");
-                            
-                            // Extract everything before the marker
-                            const markerIndex = this.buffer.indexOf(ARTIFACT_COMPLETE_MARKER);
-                            const cleanContent = this.buffer.substring(0, markerIndex);
-                            
-                            // Only send content if it's valid
-                            if (cleanContent !== undefined && cleanContent !== null) {
-                                const transformedContent = this.transform(cleanContent);
-                                this.originalStream.write(transformedContent);
-                            }
-                            
-                            this.isComplete = true;
-                            logger.info("✅ Artifact completed");
-                            return true;
-                        } else {
-                            // Potential marker found but not complete - wait for more chunks
-                            return false;
-                        }
-
-                    } else {
-                        // If no marker, just pass through
-                        if (this.buffer !== undefined && this.buffer !== null && this.buffer !== "undefined") {
-                            this.originalStream.write(this.transform(this.buffer)); 
-                        }
-                        this.buffer = "";
-                    }
-
-                } catch (error) {
-                    logger.debug("Error parsing chunk:", chunk, "continuing...");
-                }
-        
-            } else {
-                // allow meta data and other non-content to pass through
-                this.originalStream.write(chunk);
-            }
-
-            return false;
-        }
-        
-        getAccumulatedResponse() {
-            return this.llmResponse;
-        }
-        
-        isArtifactComplete() {
-            return this.isComplete;
-        }
-    }
-    
     while (!isComplete && retryCount < MAX_RETRIES) {
         // Check killswitch before each retry
         if (await isKilled(llm.params?.account?.user, context.responseStream, llm.params)) {
@@ -293,6 +181,9 @@ const handleTruncatedMode = async (originalLLM, context, dataSources) => {
             await new Promise(resolve => setTimeout(resolve, 100)); // Wait 100ms
             waitCount++;
         }
+
+        // Text held back as a possible marker start that never became the marker is ordinary text.
+        streamHandler.flush();
 
         isComplete = streamHandler.isArtifactComplete();
         const currentResponse = streamHandler.getAccumulatedResponse();
