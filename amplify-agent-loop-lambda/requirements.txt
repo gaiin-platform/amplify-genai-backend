@@ -1,7 +1,7 @@
 git+https://github.com/gaiin-platform/pycommon.git@v0.1.2
 beautifulsoup4
 aws-xray-sdk==2.14.0
-litellm==1.100.4
+litellm==1.109.0
 pydantic>=2.10.4
 requests==2.34.2
 jsonschema>=4.24.0
