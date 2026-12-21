@@ -1,8 +1,8 @@
 git+https://github.com/gaiin-platform/pycommon.git@v0.1.2
 pillow==13.0.0
-xmltodict==0.14.2
-beautifulsoup4==4.13.4
-pyyaml==6.0.3
-lxml==6.1.0
-pytz==2024.1
+xmltodict==0.15.1
+beautifulsoup4==4.15.0
+pyyaml==6.0.4
+lxml==6.2.1
+pytz==2024.2
 # via -r requirements.in

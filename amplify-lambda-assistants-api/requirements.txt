@@ -5,36 +5,36 @@ git+https://github.com/gaiin-platform/pycommon.git@v0.1.2
 #
 #    pip-compile
 #
-aiohttp==3.14.4
+aiohttp==3.14.5
     # via -r requirements.in (for async HTTP requests)
 cachetools==5.5.2
     # via google-auth
-certifi==2026.10.23
+certifi==2026.11.20
     # via requests
 cffi==2.1.1
     # via cryptography
-charset-normalizer==3.4.4
+charset-normalizer==3.5.3
     # via requests
-cryptography==50.0.0
+cryptography==50.0.2
     # via
     #   -r requirements.in
     #   msal
     #   pyjwt
-google-api-core==2.25.1
+google-api-core==2.46.0
     # via google-api-python-client
 google-api-python-client==2.204.1
     # via -r requirements.in
-google-auth==2.40.3
+google-auth==2.63.4
     # via
     #   google-api-core
     #   google-api-python-client
     #   google-auth-httplib2
     #   google-auth-oauthlib
-google-auth-httplib2==0.2.0
+google-auth-httplib2==0.4.4
     # via google-api-python-client
-google-auth-oauthlib==1.2.2
+google-auth-oauthlib==1.5.0
     # via -r requirements.in
-googleapis-common-protos==1.70.0
+googleapis-common-protos==1.76.0
     # via google-api-core
 httplib2==0.32.1
     # via
@@ -42,13 +42,13 @@ httplib2==0.32.1
     #   google-auth-httplib2
 jsonschema==4.26.0
     # Used to validate registered operation payloads.
-msal==1.39.0
+msal==1.40.0
     # via -r requirements.in
 oauthlib==4.0.1
     # via requests-oauthlib
-proto-plus==1.26.1
+proto-plus==1.29.0
     # via google-api-core
-protobuf==6.33.5
+protobuf==6.33.6
     # via
     #   -r requirements.in
     #   google-api-core
@@ -56,7 +56,7 @@ protobuf==6.33.5
     #   proto-plus
 pyasn1-modules==0.4.2
     # via google-auth
-pycparser==2.22
+pycparser==2.23
     # via cffi
 pyjwt[crypto]==2.15.1
     # via
@@ -64,7 +64,7 @@ pyjwt[crypto]==2.15.1
     #   pyjwt
 pyparsing==3.3.3
     # via httplib2
-pyyaml==6.0.3
+pyyaml==6.0.4
 requests-oauthlib==2.0.0
     # via google-auth-oauthlib
 rsa==4.9.1
@@ -73,7 +73,7 @@ s3transfer==0.19.3
     # via boto3
 six==1.17.0
     # via python-dateutil
-typing-inspection==0.4.4
+typing-inspection==0.4.5
     # via pydantic
 uritemplate==4.2.0
     # via google-api-python-client
