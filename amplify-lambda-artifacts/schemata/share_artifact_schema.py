@@ -7,8 +7,8 @@ share_artifact_schema = {
             "type": "array",
             "description": "A list of user emails",
             "items": {"type": "string"},
-            "artifact": artifact_schema,
-        }
+        },
+        "artifact": artifact_schema,
     },
     "required": ["shareWith", "artifact"],
 }
